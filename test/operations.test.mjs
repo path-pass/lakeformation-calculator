@@ -734,3 +734,28 @@ test('#5 P2-3 T27 explicit child Catalog cannot replace the root Catalog of the 
   assert.equal(substituted.steps.find(step => step.id === 'defaultDatabase').evidence[0].kind, 'inputConflict')
   assert.equal(check({ defaultCatalogId: root.id }).status, 'deny')
 })
+
+test('operation evidence uses stable diagnostics with raw query identifiers', () => {
+  const name = '顧客_名称'
+  const query = { ...athena, columns: [name] }
+  const first = scenario(query)
+  const second = scenario(query)
+  const columns = first.steps.find(item => item.id === 'source').evidence
+  assert.equal(first.status, 'deny')
+  assert.ok(columns.some(item => item.code === 'operation.columnSelectUnconfirmed' && item.params.column === name))
+  assert.deepEqual(first.evidence, second.evidence)
+  assert.ok(first.evidence.every(item => item.code && item.params && !Object.hasOwn(item, 'message')))
+  assert.notDeepEqual(first.evidence.map(item => item.id), scenario({ ...query, columns: ['another_column'] }).evidence.map(item => item.id))
+})
+
+test('AWS documentation conflict evidence keeps original English quotes', () => {
+  const result = scenario({ type: 'SearchTables', resourceShareType: 'FEDERATED' })
+  const evidence = result.steps.find(step => step.id === 'listScope').evidence[0]
+  assert.equal(evidence.code, 'operation.searchShareTypeConflict')
+  assert.equal(evidence.kind, 'documentConflict')
+  assert.deepEqual(evidence.sources.map(source => source.quote), [
+    'The allowable values are `FOREIGN` or `ALL`.',
+    'Valid Values: `FOREIGN | ALL | FEDERATED`'
+  ])
+  assert.ok(evidence.sources.every(source => !Object.hasOwn(source, 'translation')))
+})

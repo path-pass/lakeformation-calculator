@@ -140,3 +140,17 @@ test('u106#7 P3-1 reordering equivalent IAM context keys preserves the evidence 
   assert.equal(id({ a: 1, b: 2 }), id({ b: 2, a: 1 }));
   assert.notEqual(id({ a: 1, b: 2 }), id({ a: 1, b: 3 }));
 });
+
+test('u106#19 IAM evidence keeps reason and policy Sid as raw diagnostic parameters', () => {
+  const reason = 'External reviewer: unchanged 意見';
+  const [observed] = evaluateIam(snapshot([{ status: 'deny', reason }]), request).evidence;
+  assert.equal(observed.code, 'iam.observedReason');
+  assert.deepEqual(observed.params, { reason });
+  assert.equal(Object.hasOwn(observed, 'message'), false);
+  const [explicit] = local({ identity: [{ ...deny, Sid: 'DenyByExample' }] }).evidence;
+  assert.equal(explicit.code, 'iam.explicitDenySid');
+  assert.deepEqual(explicit.params, { sid: 'DenyByExample' });
+  const [missing] = evaluateIam(snapshot([]), request).evidence;
+  assert.equal(missing.code, 'iam.missing');
+  assert.deepEqual(missing.params, { action: request.action, resource: request.resource });
+});

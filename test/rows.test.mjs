@@ -398,3 +398,28 @@ test('u106#7 P2-4 RLS condition and predicate share effective request and princi
   assert.deepEqual(statuses(run({ attributesComplete: false }, local, defaultAttachment)), rows.map(() => 'unknown'));
   assert.deepEqual(statuses(run({ attributes: { department: null } }, principal, defaultAttachment)), rows.map(() => 'deny'));
 });
+
+test('u106#19 predicate issues preserve a stable code and the original token', () => {
+  const result = validatePredicate('region =', table);
+  assert.equal(result.status, 'deny');
+  assert.equal(result.evidence[0].code, 'row.missingOperand');
+  assert.deepEqual(result.evidence[0].params, {});
+  const unknown = validatePredicate('example_name = 1', table).evidence[0];
+  assert.equal(unknown.code, 'row.unknownColumn');
+  assert.deepEqual(unknown.params, { column: 'example_name' });
+  assert.equal(Object.hasOwn(unknown, 'message'), false);
+  assert.notEqual(unknown.id, validatePredicate('example_other = 1', table).evidence[0].id);
+  const runtime = evaluatePredicate("region = 'US'", table, {}).evidence.find(item => item.code === 'row.sampleColumnMissing');
+  assert.deepEqual(runtime?.params, { column: 'region' });
+});
+
+test('u106#19 RLS attachment validation and evaluation expose locale-neutral reasons', () => {
+  const missing = policy('policy', 'TRUE', ['missing']);
+  const attachmentDecision = validateAttachmentColumns(missing, table);
+  assert.deepEqual(attachmentDecision, { status: 'deny', code: 'row.attachmentColumnMissing', params: { column: 'missing' } });
+  const row = scenario([path('select', ['id'])], {
+    policies: [missing], attachments: [attachment('attachment', missing.id, local.account, 'default')],
+  });
+  assert.deepEqual(statuses(row), rows.map(() => 'deny'));
+  assert.ok(row.columns.id.evidence.some(item => item.code === attachmentDecision.code && item.params.column === 'missing' && !Object.hasOwn(item, 'message')));
+});

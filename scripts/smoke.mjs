@@ -42,7 +42,7 @@ if (process.argv.includes('--serve')) {
     assert.deepEqual(pages.map(response => response.status), [200, 200]);
     const [html, refresh] = await Promise.all(pages.map(response => response.text()));
     assert.equal(html, refresh);
-    assert.match(html, /<title>Lake Formation 权限模拟器<\/title>/);
+    assert.match(html, /<title data-i18n="ui\.title">Lake Formation Permissions Simulator<\/title>/);
     assert.equal((await fetch(new URL('/app.mjs', origin))).status, 404);
     const loaded = new Set();
     async function readAsset(reference, parent) {

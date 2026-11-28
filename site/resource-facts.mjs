@@ -1,3 +1,4 @@
+import { msg } from './diagnostics.mjs'
 import { MAX_MATCH_LENGTH, trimPathEnd } from './matching.mjs'
 import { evidenceId, recordIds } from './evidence.mjs'
 
@@ -5,12 +6,18 @@ const docs = 'https://docs.aws.amazon.com/lake-formation/latest/dg/'
 const gone = new Set(['deleted', 'missing'])
 const unavailable = new Set(['deny', 'pending', 'revoked', 'rejected', 'expired', 'unavailable', 'deleted'])
 const available = new Set(['allow', 'accepted', 'active', 'available'])
+const registrationCodes = {
+  lf: 'fact.registrationLf',
+  hybrid: 'fact.registrationHybrid',
+  unregistered: 'fact.registrationUnregistered',
+  unknown: 'fact.registrationUnknown',
+}
 
-function decision(status, rule, key, message, records, source, kind = status === 'unknown' ? 'missingEvidence' : 'documented') {
+function decision(status, rule, key, descriptor, records, source, kind = status === 'unknown' ? 'missingEvidence' : 'documented') {
   const ids = recordIds(records)
   return {
     status,
-    evidence: [{ id: evidenceId(key, ids, rule, status, message, source, kind), rule, message, records: ids, sources: [{ url: docs + source }], kind }],
+    evidence: [{ id: evidenceId(descriptor.code, ids, key, rule, status, descriptor.params, source, kind), rule, ...descriptor, records: ids, sources: [{ url: docs + source }], kind }],
   }
 }
 
@@ -76,8 +83,8 @@ export function registrationFor(snapshot, resource) {
     || resource.region && linked.region && resource.region !== linked.region)) || modes.length > 1)
   const resolved = conflict ? 'unknown' : modes[0] ?? (!location && !explicit && path && locationsComplete(snapshot, resource) ? 'unregistered' : 'unknown')
   const status = resolved === 'unknown' ? 'unknown' : 'allow'
-  const message = conflict ? '表主位置和注册记录的范围或模式冲突。' : '对象存储注册模式为 ' + resolved + '。'
-  const { evidence } = decision(status, 'R7', 'registration:' + (path ?? ''), message,
+  const descriptor = conflict ? msg('fact.registrationConflict') : msg(registrationCodes[resolved])
+  const { evidence } = decision(status, 'R7', 'registration:' + (path ?? ''), descriptor,
     [resource.id, location?.id ?? explicit, duplicate && candidates[1].id], 'hybrid-access-prerequisites.html', conflict ? 'inputConflict' : undefined)
   return { mode: resolved, location: conflict ? undefined : location, path, conflict, evidence }
 }
@@ -88,8 +95,8 @@ export function shareResourceIds(share) {
 
 export function evaluateShare(share, resource, consumerAccount, { associated = false } = {}) {
   const records = [resource.id, share?.id]
-  const decide = (status, key, message) => decision(status, 'R6', key + ':' + (consumerAccount ?? ''), message, records, 'cross-account-permissions.html')
-  if (!share) return decide('unknown', 'share-absent', '未采集适用的跨账号共享记录。')
+  const decide = (status, key, descriptor) => decision(status, 'R6', key + ':' + (consumerAccount ?? ''), descriptor, records, 'cross-account-permissions.html')
+  if (!share) return decide('unknown', 'share-absent', msg('fact.noShareRecord'))
   const consumer = share.consumerAccount ?? share.recipientAccount
   const producer = share.producerAccount
   const scope = shareResourceIds(share)
@@ -97,19 +104,19 @@ export function evaluateShare(share, resource, consumerAccount, { associated = f
   if (producer && producer !== resource.account || consumer && consumerAccount && consumer !== consumerAccount
     || (share.region ?? share.producerRegion) && (share.region ?? share.producerRegion) !== resource.region
     || explicitScope && !scope.includes(resource.id)) {
-    return decide('deny', 'share-scope', '共享对象、生产方、接收方或区域与该资源不匹配。')
+    return decide('deny', 'share-scope', msg('fact.shareScopeMismatch'))
   }
   if (unavailable.has(share.status) || share.effective === false || share.available === false || share.glueShareResource === false || share.enableHybrid === false) {
-    return decide('deny', 'share-unavailable', '共享未激活、未接受、已撤销或缺必要的 Glue/RAM 配置。')
+    return decide('deny', 'share-unavailable', msg('fact.shareUnavailable'))
   }
   if (!associated && (!scope.length || !consumer || !consumerAccount)) {
-    return decide('unknown', 'share-scope', '未采集共享对象或接收账号的确切范围。')
+    return decide('unknown', 'share-scope', msg('fact.shareScopeUnknown'))
   }
   if ((share.requiresGlueShareResource && share.glueShareResource !== true) || (share.mixedGlueRam && share.enableHybrid !== true)) {
-    return decide('unknown', 'share-configuration', '未采集同用 Glue 资源策略与 RAM 所需的配置。')
+    return decide('unknown', 'share-configuration', msg('fact.shareConfigurationUnknown'))
   }
   if (available.has(share.status) || share.available === true || share.invitationRequired === false && share.organizationEnabled === true) {
-    return decide('allow', 'share-available', '该对象的跨账号共享仍可用。')
+    return decide('allow', 'share-available', msg('fact.shareAvailable'))
   }
-  return decide('unknown', 'share-state', '共享可用性或接受状态未采集。')
+  return decide('unknown', 'share-state', msg('fact.shareStateUnknown'))
 }

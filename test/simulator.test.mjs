@@ -21,7 +21,7 @@ test('the editable demo roundtrips and links SELECT and sample evidence to the c
 });
 
 test('a missing principal is handled as a query error', () => {
-  assert.throws(() => simulate(demoSnapshot, { principalId: 'missing' }), /主体/);
+  assert.throws(() => simulate(demoSnapshot, { principalId: 'missing' }), { code: 'input.principal' });
 });
 
 test('the same Athena query preserves LF grants after an IAM veto', () => {
@@ -67,7 +67,7 @@ test('u106#6 P2-1 public simulation rejects oversized previews even without JSON
   const orders = snapshot.resources.find(item => item.id === 'orders');
   orders.columns = Array.from({ length: 101 }, (_, index) => ({ name: 'c' + index, type: 'int' }));
   snapshot.samples.orders = Array.from({ length: 100 }, () => ({}));
-  assert.throws(() => simulate(snapshot, { principalId: 'analyst' }), /样本单元格/);
+  assert.throws(() => simulate(snapshot, { principalId: 'analyst' }), { code: 'input.budget.cells' });
 });
 
 test('u106#7 P3-1 one RLS attachment has distinct evidence for different matched tables', () => {

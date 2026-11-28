@@ -4,6 +4,7 @@ import { evaluateOperation } from './operations.mjs';
 import { evaluateIam, resourceArn } from './iam.mjs';
 import { simulationBudgetError, simulationWork } from './work-budget.mjs';
 import { evidenceId, recordIds } from './evidence.mjs';
+import { DiagnosticError, msg } from './diagnostics.mjs';
 
 function jsonResult(value, copied = new WeakMap()) {
   if (value === null || typeof value !== 'object') return value;
@@ -20,7 +21,7 @@ function jsonResult(value, copied = new WeakMap()) {
 export function simulate(snapshot, query) {
   const principals = snapshot.principals;
   const principal = principals.find(item => item.id === query.principalId);
-  if (!principal) throw new Error('请选择快照中存在的主体');
+  if (!principal) throw new DiagnosticError(msg('input.principal'));
   const work = simulationWork(snapshot);
   const grants = new Map();
   const rows = new Map();
@@ -29,7 +30,7 @@ export function simulate(snapshot, query) {
     if (!grants.has(principalId)) {
       const identity = principals.find(item => item.id === principalId);
       const error = identity && simulationBudgetError(work, grants.size + 1);
-      if (error) throw new Error(error);
+      if (error) throw new DiagnosticError(error);
       grants.set(principalId, identity ? buildGrants(snapshot, identity, query) : new Map());
     }
     return grants.get(principalId);
@@ -49,7 +50,7 @@ export function simulate(snapshot, query) {
       const records = recordIds([id, principalId ?? principal.id]);
       return { status: 'unknown', evidence: [{
         id: evidenceId('R1:resource-unresolved', records, action, grantable), rule: 'R1',
-        message: '无法定位当前主体或资源', records, kind: 'missingEvidence',
+        ...msg('input.resourceUnresolved', { action }), records, kind: 'missingEvidence',
       }] };
     },
     rows(id, principalId = principal.id, internalOptions) {
@@ -89,5 +90,5 @@ export function simulate(snapshot, query) {
       evidence: item.evidence,
     }));
   // Keep shared evidence objects in memory and expand them only when exporting JSON.
-  return jsonResult({ ruleVersion: '1.1.0', schemaVersion: snapshot.schemaVersion, query, resources, operation });
+  return jsonResult({ ruleVersion: '1.2.0', schemaVersion: snapshot.schemaVersion, query, resources, operation });
 }

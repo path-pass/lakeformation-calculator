@@ -110,8 +110,10 @@ test('T06 DB creator gains no table read and late-admin DESCRIBE has both offici
   const decision = permission(entry(snapshot, 'd', late), 'DESCRIBE')
   assert.equal(decision.status, 'unknown')
   const conflict = decision.evidence.find(item => item.kind === 'documentConflict')
-  assert.equal(conflict.sources.length, 2)
-  assert.ok(conflict.sources.every(source => source.quote && source.translation && source.url))
+  assert.deepEqual(conflict.sources, [
+    { url: 'https://docs.aws.amazon.com/lake-formation/latest/dg/implicit-permissions.html', quote: 'Have Describe access to all resources in the Data Catalog except for resources shared from another account directly to a different principal.' },
+    { url: 'https://docs.aws.amazon.com/lake-formation/latest/dg/permissions-reference.html', quote: "data lake administrators added after database creation can grant permissions but don't automatically have data access permissions such as SELECT or DESCRIBE." },
+  ])
   assert.equal(can(snapshot, 'd', 'CREATE_TABLE', late, true), 'allow')
   snapshot.grants = [grant('explicit', late.id, named('d'), ['DESCRIBE'])]
   assert.equal(can(snapshot, 'd', 'DESCRIBE', late), 'allow')
@@ -142,7 +144,11 @@ test('T11 keeps observed reads while flagging include grant-option conflict and 
   const partial = grant('partial', q.id, named('t'), ['SELECT'], { columns: { include: ['id'] } })
   const first = propose(snapshot, { ...partial, grantable: ['SELECT'] })
   assert.equal(first.status, 'unknown')
-  assert.ok(first.evidence.some(item => item.kind === 'documentConflict' && item.sources.length === 2 && item.sources.every(source => source.quote && source.translation)))
+  const conflict = first.evidence.find(item => item.kind === 'documentConflict')
+  assert.deepEqual(conflict.sources, [
+    { url: 'https://docs.aws.amazon.com/lake-formation/latest/dg/data-filtering-notes.html', quote: 'To grant SELECT with the grant option and column filtering, you must use an include list, not an exclude list.' },
+    { url: 'https://docs.aws.amazon.com/lake-formation/latest/dg/lf-permissions-reference.html#perms-select', quote: "When granting SELECT, you can't include the grant option if column filtering is applied." },
+  ])
   snapshot.grants = [{ ...partial, id: 'existing', principalId: p.id, columns: { include: ['id', 'total'] }, grantable: ['SELECT'], effective: true }]
   assert.deepEqual(selected(snapshot), ['id', 'total'])
   assert.equal(propose(snapshot, partial).status, 'unknown')
@@ -687,4 +693,21 @@ test('T26 imported filtered ALL cannot produce whole-table access', () => {
   const snapshot = sample({ grants: [grant('unusable', p.id, named('t'), ['ALL'], { columns: { include: ['id'] } })] })
   assert.equal(can(snapshot, 't', 'ALL'), 'deny')
   assert.equal(can(snapshot, 't', 'INSERT'), 'deny')
+})
+
+test('grant, storage registration and share evidence export locale-neutral codes and raw parameters', () => {
+  const shared = grant('shared', customer.id, named('t'), ['SELECT'], { shareId: share.id })
+  const attribute = grant('attributes', p.id, named('t'), ['ALTER'], { condition: { tags: { 'dept-部門': ['sales'] } } })
+  const snapshot = sample({ grants: [attribute, shared], shares: [{ ...share }] })
+  const query = { principalId: p.id, context: { attributes: { 'dept-部門': 'sales' } } }
+  const output = simulate(snapshot, query).resources.find(item => item.resource.id === 't')
+  assert.equal(output.permissions.ALTER.status, 'allow')
+  const attributeCheck = output.permissions.ALTER.evidence.find(item => item.code === 'grant.checkAttribute')
+  assert.deepEqual(attributeCheck?.params, { key: 'dept-部門' })
+  assert.ok(output.hybrid.evidence.some(item => item.code === 'fact.registrationLf'))
+  const sharedTable = entry(snapshot, 't', customer)
+  assert.equal(sharedTable.share.status, 'allow')
+  assert.ok(sharedTable.share.evidence.some(item => item.code === 'fact.shareAvailable'))
+  const evidence = [...output.permissions.ALTER.evidence, ...output.hybrid.evidence, ...sharedTable.share.evidence]
+  assert.ok(evidence.every(item => typeof item.code === 'string' && item.params && !Object.hasOwn(item, 'message')))
 })

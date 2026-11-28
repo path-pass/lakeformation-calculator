@@ -10,11 +10,19 @@
   --accent-soft: #dcefee;
   --deny: #952b38;
   --caution: #75500f;
-  font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: system-ui, sans-serif;
   font-size: 15px;
   line-height: 1.5;
   color: var(--ink);
   background: var(--paper);
+}
+:root:lang(zh), [lang|="zh"] {
+  --cjk-font: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC";
+  font-family: var(--cjk-font), system-ui, sans-serif;
+}
+:root:lang(ja), [lang|="ja"] {
+  --cjk-font: "Hiragino Sans", "Yu Gothic", "Noto Sans CJK JP";
+  font-family: var(--cjk-font), system-ui, sans-serif;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -40,6 +48,8 @@ h4 { font-size: .95rem; }
 .masthead button { background: transparent; color: white; border-color: #7893a5; }
 .masthead button:hover { background: #27475d; }
 .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.language-picker { display: flex; align-items: center; gap: .45rem; color: #d9e6ec; }
+.language-picker select { color: var(--ink); margin: 0; width: auto; }
 main { margin: 0 auto; max-width: 1480px; padding: 1rem; }
 button, select, input, textarea { color: inherit; font: inherit; }
 button, select, input, textarea {
@@ -89,7 +99,7 @@ summary::marker { color: var(--accent); }
 .quick-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .25rem .5rem; }
 .quick-fields button { align-self: end; margin-top: .5rem; justify-self: start; }
 textarea { display: block; width: 100%; padding: .65rem; resize: vertical; margin: .25rem 0 .6rem; white-space: pre; }
-textarea, code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86rem; }
+textarea, code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, var(--cjk-font, monospace), monospace; font-size: .86rem; }
 .filters { display: grid; grid-template-columns: minmax(9rem, 1.5fr) repeat(2, minmax(7rem, 1fr)) auto; align-items: end; gap: .55rem; padding: .7rem 1rem; border-block: 1px solid var(--line); }
 .filters output { color: var(--muted); align-self: end; padding-bottom: .6rem; white-space: nowrap; }
 #resource-results, #operation-result:not(:empty) { padding: .7rem 1rem 1rem; }

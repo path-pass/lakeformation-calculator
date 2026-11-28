@@ -1,3 +1,5 @@
+import { msg } from './diagnostics.mjs';
+
 const maxAuthorizationDepth = 32;
 
 function authorizationDepth(grant, grantsById) {
@@ -62,10 +64,10 @@ export function simulationWork(snapshot) {
 }
 
 export function simulationBudgetError({ scan, paths, cells, sampleWork, maxDepth }, evaluations = 1) {
-  if (maxDepth > maxAuthorizationDepth) return `授权链超过 ${maxAuthorizationDepth} 层，请缩短上游授权链`;
-  if (cells * evaluations > 10000) return '样本单元格超过 10000 个，请减少样本行或列';
-  if (scan * evaluations > 150000) return '模拟要检查的资源与授权记录组合超过 150000，请缩小范围';
-  if (paths * evaluations > 12000) return '授权路径超过 12000 条，请减少通配授权或资源';
-  if (sampleWork * evaluations > 50000) return '样本单元格与适用授权路径的组合超过 50000，请减少样本或授权';
+  const limits = { cells: 10000, scan: 150000, paths: 12000, sampleWork: 50000 };
+  if (maxDepth > maxAuthorizationDepth) return msg('input.budget.depth', { limit: maxAuthorizationDepth });
+  for (const [key, value] of Object.entries({ cells, scan, paths, sampleWork })) {
+    if (value * evaluations > limits[key]) return msg('input.budget.' + key, { limit: limits[key] });
+  }
   return undefined;
 }

@@ -1,3 +1,4 @@
+import { msg } from './diagnostics.mjs'
 import { validatePredicate } from './rows.mjs'
 import { isLfTagValue, isTagExpression, savedExpression } from './lf-tag-input.mjs'
 import { lookupRequestAttribute } from './request-attributes.mjs'
@@ -11,12 +12,12 @@ const sources = {
   R6: 'cross-account-permissions.html', R7: 'hybrid-access-workflow.html',
 }
 const adminConflict = [
-  { url: docs + 'implicit-permissions.html', quote: 'Have Describe access to all resources in the Data Catalog except for resources shared from another account directly to a different principal.', translation: '管理员可查看 Catalog 内所有资源，直接从其他账号分享给另一主体的资源除外。' },
-  { url: docs + 'permissions-reference.html', quote: "data lake administrators added after database creation can grant permissions but don't automatically have data access permissions such as SELECT or DESCRIBE.", translation: '数据库创建之后获任的管理员可授予权限，但不会自动获得 SELECT 或 DESCRIBE 等数据访问权限。' },
+  { url: docs + 'implicit-permissions.html', quote: 'Have Describe access to all resources in the Data Catalog except for resources shared from another account directly to a different principal.' },
+  { url: docs + 'permissions-reference.html', quote: "data lake administrators added after database creation can grant permissions but don't automatically have data access permissions such as SELECT or DESCRIBE." },
 ]
 const includeConflict = [
-  { url: docs + 'data-filtering-notes.html', quote: 'To grant SELECT with the grant option and column filtering, you must use an include list, not an exclude list.', translation: '带 grant option 的列过滤 SELECT 必须使用包含列表。' },
-  { url: docs + 'lf-permissions-reference.html#perms-select', quote: "When granting SELECT, you can't include the grant option if column filtering is applied.", translation: '应用列过滤时，SELECT 授权不能包含 grant option。' },
+  { url: docs + 'data-filtering-notes.html', quote: 'To grant SELECT with the grant option and column filtering, you must use an include list, not an exclude list.' },
+  { url: docs + 'lf-permissions-reference.html#perms-select', quote: "When granting SELECT, you can't include the grant option if column filtering is applied." },
 ]
 const datashareSource = { url: docs + 'notes-rs-datashare.html' }
 const udfSources = [
@@ -55,11 +56,11 @@ function includePrincipal(principals, principal) {
   if (principal.arn) principals.set(principal.arn, principal)
 }
 
-function result(status, rule, message, records = [], details = {}) {
+function result(status, rule, descriptor, records = [], details = {}) {
   const ids = recordIds(records)
   return {
     status,
-    evidence: [{ id: evidenceId(rule, ids, status, message, details.kind, details.sources), rule, message, records: ids, sources: [{ url: docs + sources[rule] }], ...details }],
+    evidence: [{ id: evidenceId(descriptor.code, ids, rule, status, descriptor.params, details.kind, details.sources), rule, ...descriptor, records: ids, sources: [{ url: docs + sources[rule] }], ...details }],
   }
 }
 
@@ -226,36 +227,36 @@ function scopeMatch(ctx, selector, resource, grant) {
   const expression = expressionFor(ctx, selector)
   const { tags, columnTags, tagRecords } = tagsFor(ctx, resource)
   const ids = [grant?.id, resource.id, selector.expressionId, ...tagRecords]
-  if (!expression || account === undefined) return { ...matched, decision: result('unknown', 'R2', '未采集有效的 LF-Tag 表达式正文或其所属账号。', ids) }
+  if (!expression || account === undefined) return { ...matched, decision: result('unknown', 'R2', msg('grant.tagExpressionScope'), ids) }
   const keys = Object.keys(normalizeTags(expression))
   if ([tags, ...Object.values(columnTags)].some(assignments => keys.some(key => Object.hasOwn(assignments, key) && assignments[key] === undefined))) {
-    return { ...matched, decision: result('unknown', 'R2', '表达式引用了不合法的 LF-Tag 赋值。', ids, { kind: 'inputConflict' }) }
+    return { ...matched, decision: result('unknown', 'R2', msg('grant.invalidTagAssignment'), ids, { kind: 'inputConflict' }) }
   }
   const tableMatched = matchesTags(expression, tags)
   const columns = resource.type === 'table' ? names.filter(name => matchesTags(expression, columnTags[name])) : names
   if (!tableMatched && !columns.length) {
-    if (['partial', 'unknown'].includes(completeness(ctx.snapshot, 'tags', resource))) return { ...matched, decision: result('unknown', 'R2', '相关 LF-Tag 赋值未完整采集。', ids) }
+    if (['partial', 'unknown'].includes(completeness(ctx.snapshot, 'tags', resource))) return { ...matched, decision: result('unknown', 'R2', msg('grant.partialTagAssignments'), ids) }
     return null
   }
   if (resource.type === 'table' && !names.length && !Array.isArray(resource.columns)) {
-    return { ...matched, decision: result('unknown', 'R2', '未采集表列，无法检查有效标签覆盖。', ids) }
+    return { ...matched, decision: result('unknown', 'R2', msg('grant.missingTagColumns'), ids) }
   }
   if (!region && knownRegions(ctx, account).length > 1) {
-    return { ...matched, columns, partial: columns.length !== names.length, decision: result('unknown', 'R2', '标签授权未标明其所属 Region，且账号有多个 Region。', ids) }
+    return { ...matched, columns, partial: columns.length !== names.length, decision: result('unknown', 'R2', msg('grant.ambiguousTagRegion'), ids) }
   }
-  return { ...matched, columns, partial: columns.length !== names.length, decision: result('allow', 'R2', '按库、表和列的有效 LF-Tag 匹配表达式。', ids) }
+  return { ...matched, columns, partial: columns.length !== names.length, decision: result('allow', 'R2', msg('grant.tagExpressionMatched'), ids) }
 }
 
 function conditionMatch(condition, principal, query, rule, ids) {
   if (!condition) return known('allow')
-  if (principal.type === 'identityCenter') return result('deny', rule, 'Identity Center 主体不适用 LF ABAC 属性。', ids)
-  if (condition.status && ['allow', 'deny', 'unknown'].includes(condition.status)) return result(condition.status, rule, '使用该请求的条件判断证据。', ids)
-  if (!condition.tags || !Object.keys(condition.tags).length) return result('unknown', rule, '属性条件未采集。', ids)
+  if (principal.type === 'identityCenter') return result('deny', rule, msg('grant.unsupportedIdentityCenterAbac'), ids)
+  if (condition.status && ['allow', 'deny', 'unknown'].includes(condition.status)) return result(condition.status, rule, msg('grant.observedCondition'), ids)
+  if (!condition.tags || !Object.keys(condition.tags).length) return result('unknown', rule, msg('grant.missingAttributeCondition'), ids)
   const checks = Object.entries(condition.tags).map(([key, values]) => {
     const { status: fact, value } = lookupRequestAttribute(principal, query.context, key)
     const status = fact === 'uncollected' || !Array.isArray(values) || !values.every(item => typeof item === 'string') ? 'unknown'
       : fact === 'available' && typeof value === 'string' && values.includes(value) ? 'allow' : 'deny'
-    return result(status, rule, '按实际 IAM 主体或会话属性检查 ' + key + '。', ids)
+    return result(status, rule, msg('grant.checkAttribute', { key }), ids)
   })
   return every(...checks)
 }
@@ -276,7 +277,7 @@ function principalMatch(ctx, grant, principal, resource, query, accountOnly = fa
     if (recipient?.type === 'organization' || recipient?.type === 'ou') {
       const memberships = principal.memberships ?? ctx.principals.get(principal.account)?.memberships
         ?? ctx.snapshot.accounts?.find(account => account.id === principal.account)?.memberships
-      if (!matches && !memberships) return result('unknown', 'R6', '未采集此账号的组织或 OU 成员关系。', ids)
+      if (!matches && !memberships) return result('unknown', 'R6', msg('grant.missingOrganizationMembership'), ids)
       matches ||= memberships?.includes(recipient.id)
     } else {
       matches ||= principal.account === (recipient?.account ?? grant.principalId)
@@ -284,17 +285,17 @@ function principalMatch(ctx, grant, principal, resource, query, accountOnly = fa
   } else if (recipient?.type === 'group' && recipient.groupType !== 'iam' || principal.groups?.includes(grant.principalId) && !recipient) {
     matches ||= principal.groups?.some(group => group === grant.principalId || group === recipient?.id)
     if (!matches && principal.groups === undefined && ['identityCenter', 'quick', 'saml'].includes(principal.type)) {
-      return result('unknown', 'R2', '未采集选定主体的有效组成员关系。', ids)
+      return result('unknown', 'R2', msg('grant.missingGroupMembership'), ids)
     }
   }
   if (!matches) return null
-  const identity = result('allow', 'R2', '命中选定主体、已知组或适用账号范围。', ids)
+  const identity = result('allow', 'R2', msg('grant.principalMatched'), ids)
   if (principal.type === 'quick' || principal.type === 'identityCenter') {
     const mapped = query.context?.identityMapped ?? principal.identityMapped
     const integration = query.context?.integration ?? principal.integration
     const values = [mapped, integration]
     const status = values.includes(false) ? 'deny' : values.every(value => value === true) ? 'allow' : 'unknown'
-    return every(identity, result(status, 'R2', '检查身份集成及请求身份映射。', ids))
+    return every(identity, result(status, 'R2', msg('grant.checkIdentityMapping'), ids))
   }
   return identity
 }
@@ -303,7 +304,7 @@ function columnScope(selection, resource, ids) {
   const columns = resource.columns ?? []
   const names = columns.map(column => column.name)
   if (!selection) return { columns: names, partial: false, decision: known('allow') }
-  if (!Array.isArray(resource.columns)) return { columns: [], partial: true, decision: result('unknown', 'R4', '未采集列定义，无法解析列过滤。', ids) }
+  if (!Array.isArray(resource.columns)) return { columns: [], partial: true, decision: result('unknown', 'R4', msg('grant.missingColumnDefinitions'), ids) }
   const include = Array.isArray(selection.include)
   const exclude = Array.isArray(selection.exclude)
   const requested = selection.include ?? selection.exclude ?? []
@@ -322,19 +323,19 @@ function columnScope(selection, resource, ids) {
     ? requestedFields.some(parent => within(parent, field))
     : requestedFields.every(excluded => !within(excluded, field) && !within(field, excluded)))
     .map(({ column }) => column.name)
-  if (invalid || !selected.length) return { columns: selected, partial: true, decision: result('deny', 'R4', '列过滤引用无效、歧义、超出嵌套限制或排除了分区键。', ids) }
-  return { columns: selected, partial: selected.length !== names.length, decision: result('allow', 'R4', '按列包含或排除清单确定可见范围。', ids) }
+  if (invalid || !selected.length) return { columns: selected, partial: true, decision: result('deny', 'R4', msg('grant.invalidColumnFilter'), ids) }
+  return { columns: selected, partial: selected.length !== names.length, decision: result('allow', 'R4', msg('grant.columnFilterApplied'), ids) }
 }
 
 function resourceShareChecks(ctx, resource) {
   const keyKind = resource.encryption?.kind ?? resource.encryption?.type
-  if (['awsGlue', 'awsManaged'].includes(keyKind)) return result('deny', 'R6', '该对象仍由 Glue 服务管理密钥加密，无法跨账号共享。', [resource.id], {
+  if (['awsGlue', 'awsManaged'].includes(keyKind)) return result('deny', 'R6', msg('grant.glueManagedKeyBlocksShare'), [resource.id], {
     sources: [{ url: docs + 'cross-account-prereqs.html' }, { url: 'https://docs.aws.amazon.com/glue/latest/dg/encrypt-glue-data-catalog.html' }],
   })
   const registration = resourceRegistration(ctx, resource)
   const compatible = compatibility(ctx, resource, [...ctx.grants.values()])
   if (compatible.status === 'allow') {
-    if (registration.mode === 'lf') return result('deny', 'R7', '普通 LF 注册的资源必须撤销 IAMAllowedPrincipals 方可跨账号共享。', [resource.id], {
+    if (registration.mode === 'lf') return result('deny', 'R7', msg('grant.shareRequiresRevokingIamAllowedPrincipals'), [resource.id], {
       sources: [{ url: docs + 'cross-account-prereqs.html' }],
     })
     if (registration.conflict) return { status: 'unknown', evidence: registration.evidence }
@@ -352,18 +353,18 @@ function sharing(ctx, grant, resource, recipient, action, proposed = false, cons
     || (resource.type === 'database' && ['ALL', 'DROP'].includes(action))
     || (resource.type === 'filter' && action === 'DESCRIBE')
     || recipient?.type === 'identityCenter' || grant.condition) {
-    return result('deny', 'R6', '该资源、权限或受让主体类别不允许跨账号授予。', ids)
+    return result('deny', 'R6', msg('grant.crossAccountGrantUnsupported'), ids)
   }
   const aggregate = aggregateTypes.includes(recipient?.type) || /^\d{12}$/.test(grant.principalId)
-  if (!grant.upstreamId && aggregate && !grantsOption(grant, action)) return result('deny', 'R6', '账号、组织和 OU 的共享需要相应 grant option。', ids)
+  if (!grant.upstreamId && aggregate && !grantsOption(grant, action)) return result('deny', 'R6', msg('grant.aggregateShareRequiresOption'), ids)
   if (action === 'DATA_LOCATION_ACCESS') {
     const owner = resource.registrationCatalogId ?? resource.catalogId ?? resource.account
     const provided = grant.registrationCatalogId
-    if (grant.upstreamId && provided !== owner) return result(provided === undefined ? 'unknown' : 'deny', 'R6', '位置转授必须使用注册所有者的 Catalog ID。', ids, {
+    if (grant.upstreamId && provided !== owner) return result(provided === undefined ? 'unknown' : 'deny', 'R6', msg('grant.locationRegrantCatalog'), ids, {
       sources: [{ url: docs + 'regranting-locations.html' }],
     })
-    if (!aggregate && !grant.upstreamId) return result('deny', 'R6', '跨账号位置权限须由接收账号转授。', ids)
-    return result('allow', 'R6', '位置授权按注册者的 Catalog 匹配，无须 RAM。', ids)
+    if (!aggregate && !grant.upstreamId) return result('deny', 'R6', msg('grant.locationRegrantByRecipient'), ids)
+    return result('allow', 'R6', msg('grant.locationAccessNoRam'), ids)
   }
   const prerequisite = resourceShareChecks(ctx, resource)
   if (prerequisite.status === 'deny') return prerequisite
@@ -374,28 +375,28 @@ function sharing(ctx, grant, resource, recipient, action, proposed = false, cons
     return actualShare
   }
   if (resource.type === 'udf' && grant.mechanism === 'ram') {
-    return result('deny', 'R6', 'Governed UDF 不支持经 RAM 跨账号共享。', ids, { sources: udfSources })
+    return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
   }
   if (grant.upstreamId) return !proposed && actualShare ? every(prerequisite, actualShare) : prerequisite
-  if (!aggregate && proposed && grantsOption(grant, action)) return result('deny', 'R6', '直接授给外部主体的权限不能带 grant option。', ids)
+  if (!aggregate && proposed && grantsOption(grant, action)) return result('deny', 'R6', msg('grant.externalPrincipalOptionUnsupported'), ids)
   if (resource.type === 'udf' && !grant.upstreamId) {
     const modes = unique([grant.mechanism, record?.mechanism].filter(Boolean))
     if (modes.length === 1 && modes[0] === 'ram') {
-      return result('deny', 'R6', 'Governed UDF 不支持经 RAM 跨账号共享。', ids, { sources: udfSources })
+      return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
     }
     const observedEmr = modes.length === 1 && modes[0] === 'emr' && grant.effective === true && !proposed
     if (!observedEmr || action !== 'EXECUTE') {
-      return result('unknown', 'R6', '未确认 governed UDF 的跨账号 EMR EXECUTE 授权路径。', ids, { sources: udfSources })
+      return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
     }
-    if (!record) return every(prerequisite, result('allow', 'R6', '已观测 EMR 跨账号 UDF EXECUTE 授权，作业前提需另行检查。', ids, { sources: udfSources }))
+    if (!record) return every(prerequisite, result('allow', 'R6', msg('grant.observedEmrUdfExecute'), ids, { sources: udfSources }))
   }
   if (proposed) return prerequisite
   if (actualShare) return every(prerequisite, actualShare)
   if (grant.effective === true && !grant.shareId) {
-    return every(prerequisite, result('allow', 'R6', '该跨账号授权已观测生效。', ids))
+    return every(prerequisite, result('allow', 'R6', msg('grant.observedExternalGrant'), ids))
   }
   const missing = !record && completeness(ctx.snapshot, 'shares', resource) === 'complete'
-  return result(missing ? 'deny' : 'unknown', 'R6', missing ? '完整共享集合中未找到适用共享。' : '共享可用性或接受状态未采集。', ids)
+  return result(missing ? 'deny' : 'unknown', 'R6', missing ? msg('grant.noShareInCompleteSnapshot') : msg('fact.shareStateUnknown'), ids)
 }
 
 function grantsOption(grant, action) {
@@ -407,10 +408,10 @@ function selectScope(ctx, grant, resource, matched) {
   const ids = [grant.id, resource.id, grant.filterId]
   const filter = ctx.filters.get(grant.filterId)
   if (grant.filterId && !filter) {
-    return { ...matched, decision: every(matched.decision, result('unknown', 'R4', '未采集授权引用的数据过滤器。', ids)) }
+    return { ...matched, decision: every(matched.decision, result('unknown', 'R4', msg('grant.missingDataFilter'), ids)) }
   }
   if (filter && filter.tableId !== resource.id || filter && resource.type !== 'table' || grant.columns && !dataTypes.includes(resource.type)) {
-    return { ...matched, decision: every(matched.decision, result('deny', 'R4', '数据过滤器不适用于该资源或对象类型。', ids)) }
+    return { ...matched, decision: every(matched.decision, result('deny', 'R4', msg('grant.filterTargetMismatch'), ids)) }
   }
   const original = columnScope(grant.columns, resource, ids)
   const filtered = columnScope(filter?.columns, resource, ids)
@@ -425,7 +426,7 @@ function selectScope(ctx, grant, resource, matched) {
   if (partial && predicates.length) {
     const datashare = isDatashare(ctx, resource)
     const nested = resource.columns?.some(column => columns.includes(column.name) && (column.path ?? column.nestedPath)?.length > 1)
-    if (datashare || nested) checks.push(result('deny', 'R4', '该联邦映射或嵌套列不支持单元格过滤。', ids))
+    if (datashare || nested) checks.push(result('deny', 'R4', msg('grant.cellFilterUnsupported'), ids))
   }
   const selection = [grant.columns, filter?.columns].find(item => item?.exclude) ?? grant.columns ?? filter?.columns
   return { ...matched, columns, predicates, partial, selection, decision: every(...checks) }
@@ -453,10 +454,10 @@ function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Se
   if (!expanded.includes(action)) return null
   const recipient = ctx.principals.get(grant.principalId)
   const issuer = ctx.principals.get(grant.grantorId)
-  const active = result(grant.revoked || grant.effective === false || inactive(ctx, resource) ? 'deny' : 'allow', 'R1', '检查命名对象或选择器及授权是否仍生效。', ids)
+  const active = result(grant.revoked || grant.effective === false || inactive(ctx, resource) ? 'deny' : 'allow', 'R1', msg('grant.checkGrantActive'), ids)
   const limited = grant.columns || grant.filterId
   const valid = limited && (grant.selector.type !== 'named' || raw.some(permission => permission !== 'SELECT'))
-    ? result('deny', 'R4', '列或数据过滤器选择器仅用于命名表 SELECT。', ids) : known('allow')
+    ? result('deny', 'R4', msg('grant.filteredGrantOnlyNamedSelect'), ids) : known('allow')
   const shared = sharing(ctx, grant, resource, recipient, raw.includes('ALL') && resource.type === 'database' ? 'ALL' : action, false, consumerAccount)
   let decision = every(scope.decision, active, shared, valid)
   let share = grant.shareId && action !== 'DATA_LOCATION_ACCESS' ? every(match.decision, active, shared, valid) : undefined
@@ -470,9 +471,9 @@ function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Se
     const upstream = ctx.grants.get(grant.upstreamId)
     if (!upstream) {
       const available = completeness(ctx.snapshot, 'grants', resource) === 'complete'
-      decision = every(decision, result(available ? 'deny' : 'unknown', 'R6', '授权缺少可用的上游记录。', ids))
+      decision = every(decision, result(available ? 'deny' : 'unknown', 'R6', msg('grant.missingActiveUpstreamGrant'), ids))
     } else if (seen.has(grant.id)) {
-      decision = every(decision, result('unknown', 'R6', '上游授权形成循环引用。', ids, { kind: 'inputConflict' }))
+      decision = every(decision, result('unknown', 'R6', msg('grant.upstreamGrantCycle'), ids, { kind: 'inputConflict' }))
     } else {
       const upper = grantScope(ctx, upstream, resource, action, consumerAccount, new Set([...seen, grant.id]))
       const parentRecipient = ctx.principals.get(upstream.principalId)
@@ -483,7 +484,7 @@ function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Se
         && (parentRecipient?.type !== 'account' || parentRecipient.account === receivingAccount)
       const delegated = upper && lineage && !aggregateTypes.includes(recipient?.type) && grant.principalId !== 'IAMAllowedPrincipals'
         ? every(member, upper.decision, upstream.effective === true && upper.option && !upper.selection?.exclude ? known('allow') : grantOptionDecision(upstream, upper, resource, action))
-        : result(upper && !receivingAccount ? 'unknown' : 'deny', 'R6', '上游授权不覆盖该资源、权限或消费账号主体。', ids)
+        : result(upper && !receivingAccount ? 'unknown' : 'deny', 'R6', msg('grant.upstreamGrantScopeMismatch'), ids)
       decision = every(decision, delegated)
       if (upper?.share) {
         share = every(share ?? known('allow'), match.decision, active, valid, upper.share, delegated)
@@ -498,23 +499,23 @@ function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Se
     }
   }
   if (action === 'SELECT' && scope.partial && !scope.columns.length && scope.decision.status !== 'unknown') {
-    decision = every(decision, result('deny', 'R4', '列授权与上游范围没有交集。', ids))
+    decision = every(decision, result('deny', 'R4', msg('grant.noUpstreamColumnOverlap'), ids))
   }
   if (action === 'SELECT' && grant.upstreamId && scope.partial && scope.predicates.length && isDatashare(ctx, resource)) {
-    decision = every(decision, result('deny', 'R4', '联邦 datashare 不支持合并后的单元格过滤。', ids, { sources: [datashareSource] }))
+    decision = every(decision, result('deny', 'R4', msg('grant.datashareCombinedCellFilterUnsupported'), ids, { sources: [datashareSource] }))
   }
   return { ...scope, decision, option, grant, action, share, associatedShareIds, super: action === 'SELECT' && !scope.partial && !scope.predicates.length && (raw.includes('ALL') || match.inheritedSuper) }
 }
 
 function grantOptionDecision(grant, scope, resource, action) {
   const ids = [grant.id, resource.id, grant.filterId]
-  if (!scope.option) return result('deny', 'R5', '该授权没有适用的 grant option。', ids)
-  if (action === 'SELECT' && scope.selection?.exclude) return result('deny', 'R5', '列排除清单不能带 grant option。', ids)
+  if (!scope.option) return result('deny', 'R5', msg('grant.noGrantOption'), ids)
+  if (action === 'SELECT' && scope.selection?.exclude) return result('deny', 'R5', msg('grant.excludedColumnGrantOption'), ids)
   if (action === 'SELECT' && scope.partial && grant.selector.type !== 'tagPolicy') {
-    if (grant.columns?.exclude) return result('deny', 'R5', '列排除清单不能带 grant option。', ids)
-    return result('unknown', 'R5', '列包含清单的 grant option 存在 AWS 文档冲突。', ids, { kind: 'documentConflict', sources: includeConflict })
+    if (grant.columns?.exclude) return result('deny', 'R5', msg('grant.excludedColumnGrantOption'), ids)
+    return result('unknown', 'R5', msg('grant.columnGrantOptionConflict'), ids, { kind: 'documentConflict', sources: includeConflict })
   }
-  return result('allow', 'R5', '授权包含该权限及可转授范围。', ids)
+  return result('allow', 'R5', msg('grant.grantOptionScope'), ids)
 }
 
 function issuedFirst(a, b) {
@@ -552,7 +553,7 @@ function tablePermissionConflicts(ctx, resource, paths) {
           break
         }
       }
-      if (witness) path.conflict = result(status, 'R4', '命名部分列 SELECT 与整表 DESCRIBE 或表修改权限不兼容。', [resource.id, subject, path.grant.id, witness.grant.id], {
+      if (witness) path.conflict = result(status, 'R4', msg('grant.tableColumnPermissionConflict'), [resource.id, subject, path.grant.id, witness.grant.id], {
         kind: status === 'unknown' ? 'inputConflict' : undefined,
       })
     }
@@ -593,15 +594,15 @@ function compatibilityFor(ctx, resource, grants) {
   const records = grants.filter(grant => grant.principalId === 'IAMAllowedPrincipals' && !grant.revoked && grant.effective !== false
     && actions(grant.permissions).includes('ALL') && scopeMatch(ctx, grant.selector, resource, grant))
   if (resource.type === 'table' && isDatashare(ctx, resource)) {
-    return result('deny', 'R7', 'Redshift datashare 联邦表不支持 IAMAllowedPrincipals；冲突记录不能启用 IAM 兼容路径。', [resource.id, ...records.map(grant => grant.id)], {
+    return result('deny', 'R7', msg('grant.datashareIamAllowedPrincipalsDisabled'), [resource.id, ...records.map(grant => grant.id)], {
       kind: records.length || resource.iamAllowedPrincipals === true ? 'inputConflict' : undefined,
       sources: [datashareSource],
     })
   }
   if (typeof resource.iamAllowedPrincipals === 'boolean') return known(resource.iamAllowedPrincipals ? 'allow' : 'deny')
   return records.length
-    ? result('allow', 'R7', '该资源存在 IAMAllowedPrincipals Super 兼容授权。', records.map(grant => grant.id))
-    : result(completeness(ctx.snapshot, 'grants', resource) === 'complete' ? 'deny' : 'unknown', 'R7', '没有已知适用的 IAMAllowedPrincipals Super 兼容授权。', [resource.id])
+    ? result('allow', 'R7', msg('grant.iamAllowedPrincipalsFound'), records.map(grant => grant.id))
+    : result(completeness(ctx.snapshot, 'grants', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.iamAllowedPrincipalsUnverified'), [resource.id])
 }
 
 function hybridFor(ctx, resource, principal, query, grants) {
@@ -622,15 +623,15 @@ function hybridFor(ctx, resource, principal, query, grants) {
       const hasDatabaseOptIn = optIns.some(candidate => candidate.effective !== false && !candidate.revoked
         && candidate.account === opt.account && candidate.principalId === opt.principalId
         && candidate.selector?.type === 'named' && candidate.selector.resourceId === resource.parentId)
-      if (!hasDatabaseOptIn) return result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', '跨账号 All Tables 需要对应库的 opt-in。', ids)
+      if (!hasDatabaseOptIn) return result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.crossAccountWildcardDatabaseOptIn'), ids)
     }
-    return every(scope.decision, identity, conditionMatch(opt.condition, principal, query, 'R7', ids), result('allow', 'R7', '命中显式或属性 opt-in。', ids))
+    return every(scope.decision, identity, conditionMatch(opt.condition, principal, query, 'R7', ids), result('allow', 'R7', msg('grant.optInMatched'), ids))
   }).filter(Boolean)
   const project = lookupRequestAttribute(principal, query.context, 'AmazonDataZoneProject')
   if (iamTypes.includes(principal.type) && project.status === 'available' && typeof project.value === 'string') {
-    opts.push(result('allow', 'R7', 'AmazonDataZoneProject 标签使主体对 Catalog 资源 opt in。', [principal.id, resource.id], { sources: [{ url: docs + 'abac-considerations.html' }] }))
+    opts.push(result('allow', 'R7', msg('grant.dataZoneProjectOptIn'), [principal.id, resource.id], { sources: [{ url: docs + 'abac-considerations.html' }] }))
   }
-  const defaultOptIn = result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', '未找到适用 opt-in。', [principal.id, resource.id])
+  const defaultOptIn = result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.noOptIn'), [principal.id, resource.id])
   const opted = any(opts.length ? [...opts, defaultOptIn] : [defaultOptIn])
   let metadata = iamAllowed.status === 'deny' || opted.status === 'allow' ? 'lf'
     : iamAllowed.status === 'allow' && opted.status === 'deny' ? 'iam' : 'unknown'
@@ -641,7 +642,7 @@ function hybridFor(ctx, resource, principal, query, grants) {
   } else if (registration.mode === 'lf' && iamAllowed.status === 'allow' && opted.status !== 'allow') {
     metadata = 'unknown'
     storage = 'unknown'
-    registrationEvidence.push(...result('unknown', 'R7', '普通 LF 注册同时保留 IAMAllowedPrincipals Super，兼容路径证据冲突。', [resource.id], { kind: 'inputConflict' }).evidence)
+    registrationEvidence.push(...result('unknown', 'R7', msg('grant.iamAllowedPrincipalsRegistrationConflict'), [resource.id], { kind: 'inputConflict' }).evidence)
   }
   if (registration.conflict && iamAllowed.status === 'allow' && opted.status !== 'allow') metadata = 'unknown'
   return { metadata, storage, evidence: [...iamAllowed.evidence, ...opted.evidence, ...registrationEvidence] }
@@ -663,7 +664,7 @@ function pathsFor(ctx, resource, principal, query, allGrants) {
     if (resource.type === 'database' && grant.selector?.type === 'allTables' && grant.selector.databaseId === resource.id
       && actsOnTables(grant) && resource.account === principal.account && iamTypes.includes(principal.type)
       && !grant.condition && !grant.upstreamId && !grant.revoked && grant.effective !== false) {
-      use('DESCRIBE', every(identity, result('allow', 'R3', '本账号 All Tables 授权派生该库的 DESCRIBE。', [grant.id, resource.id], {
+      use('DESCRIBE', every(identity, result('allow', 'R3', msg('grant.allTablesDatabaseDescribe'), [grant.id, resource.id], {
         sources: [{ url: docs + 'granting-catalog-permissions.html' }],
       })), known('deny'), { implicit: true })
     }
@@ -696,7 +697,7 @@ function pathsFor(ctx, resource, principal, query, allGrants) {
   }
   for (const paths of filtersPerPrincipal.values()) {
     if (new Set(paths.map(path => path.grant.filterId)).size <= 100) continue
-    const invalid = result('unknown', 'R4', '同一主体和表的有效数据过滤器超过 100，快照未标明生效范围。', [resource.id, ...paths.map(path => path.grant.id)], { kind: 'inputConflict' })
+    const invalid = result('unknown', 'R4', msg('grant.tooManyEffectiveDataFilters'), [resource.id, ...paths.map(path => path.grant.id)], { kind: 'inputConflict' })
     for (const path of paths) {
       path.decision = every(path.decision, invalid)
       path.grantable = every(path.grantable, invalid)
@@ -711,15 +712,15 @@ function pathsFor(ctx, resource, principal, query, allGrants) {
   const consumerAdmin = lineage && full && lineage.creator.account === principal.account
   const ids = [resource.id, principal.id, lineage?.grant?.id, lineage?.upper?.id]
   const creatorRights = creator || consumerAdmin && lineage.accountCreation
-  const implicit = (action, status, message, options = {}) => {
-    const using = result(status, 'R3', message, ids, options)
+  const implicit = (action, status, descriptor, options = {}) => {
+    const using = result(status, 'R3', descriptor, ids, options)
     use(action, using, creatorRights ? using : known('deny'), { implicit: true, super: action === 'SELECT' && status === 'allow', localOnly: !!lineage })
   }
   if (creatorRights || consumerAdmin && !lineage.accountCreation) {
     const status = creatorRights ? 'allow' : 'unknown'
     for (const action of [...(permissions[resource.type] ?? []), 'ALL']) {
-      implicit(action, status, creator ? '对象创建者保留该对象的隐含权限。'
-        : lineage.accountCreation ? '接收账号管理员由账号级 CREATE_TABLE 路径获得新表权限。' : '仅有直接授予或缺少完整建表来源，不能确认接收账号管理员的新表权限。', {
+      implicit(action, status, creator ? msg('grant.creatorImplicitPermissions')
+        : lineage.accountCreation ? msg('grant.recipientAdminCreateTablePermissions') : msg('grant.recipientAdminCreationUnverified'), {
         sources: [{ url: docs + 'lf-permissions-reference.html#perms-create-table' }],
       })
     }
@@ -729,23 +730,23 @@ function pathsFor(ctx, resource, principal, query, allGrants) {
     const createdAt = database?.createdAt
     const appointedAt = principal.appointedAt
     if (database && !creator && full && (!createdAt || !appointedAt)) {
-      implicit('DESCRIBE', 'unknown', '未采集库创建或管理员任命时序。')
+      implicit('DESCRIBE', 'unknown', msg('grant.adminTimingMissing'))
     } else if (database && !creator && full && appointedAt > createdAt) {
-      implicit('DESCRIBE', 'unknown', '晚任数据湖管理员的隐含 DESCRIBE 存在 AWS 文档冲突。', { kind: 'documentConflict', sources: adminConflict })
+      implicit('DESCRIBE', 'unknown', msg('grant.lateAdminDescribeConflict'), { kind: 'documentConflict', sources: adminConflict })
     } else {
-      implicit('DESCRIBE', 'allow', '本账号的数据湖管理员有元数据查看权限。')
+      implicit('DESCRIBE', 'allow', msg('grant.adminMetadataAccess'))
     }
   }
   if (local && full) {
-    if (catalogTypes.includes(resource.type)) implicit('CREATE_DATABASE', 'allow', '数据湖管理员可创建数据库。')
-    if (resource.type === 'location') implicit('DATA_LOCATION_ACCESS', 'allow', '数据湖管理员可访问数据湖注册位置。')
+    if (catalogTypes.includes(resource.type)) implicit('CREATE_DATABASE', 'allow', msg('grant.adminCreateDatabase'))
+    if (resource.type === 'location') implicit('DATA_LOCATION_ACCESS', 'allow', msg('grant.adminRegisteredLocations'))
     for (const action of [...(permissions[resource.type] ?? []), ...(catalogTypes.includes(resource.type) ? catalogPermissions : []), 'ALL']) {
-      use(action, known('deny'), result('allow', 'R3', '数据湖管理员可授予本方对象的该权限，实际请求另需 IAM。', ids), { management: true, localOnly: !!lineage })
+      use(action, known('deny'), result('allow', 'R3', msg('grant.adminManagedGrant'), ids), { management: true, localOnly: !!lineage })
     }
   }
   if (consumerAdmin && !lineage.accountCreation) {
     for (const action of [...(permissions[resource.type] ?? []), 'ALL']) {
-      use(action, known('deny'), result('unknown', 'R3', '缺少账号级建表来源，无法确认为接收账号管理员提供转授权限。', ids), { management: true, localOnly: true })
+      use(action, known('deny'), result('unknown', 'R3', msg('grant.recipientAdminRegrantUnverified'), ids), { management: true, localOnly: true })
     }
   }
   return outcomes
@@ -760,9 +761,9 @@ function metadataPaths(ctx, entries, principal) {
   for (const entry of entries.values()) {
     const resource = entry.resource
     const candidates = entry.paths.filter(path => path.grant && !path.grant.condition && path.action !== 'DESCRIBE' && path.decision.status !== 'deny')
-    const add = (target, path, message, full = false) => {
+    const add = (target, path, descriptor, full = false) => {
       if (!target || inactive(ctx, target.resource)) return
-      const derived = every(path.decision, result('allow', 'R3', message, [path.grant?.id, resource.id, target.resource.id], {
+      const derived = every(path.decision, result('allow', 'R3', descriptor, [path.grant?.id, resource.id, target.resource.id], {
         sources: [{ url: docs + 'granting-catalog-permissions.html' }],
       }))
       target.derived.push({ ...path, decision: derived, columns: full ? (target.resource.columns ?? []).map(column => column.name) : path.columns })
@@ -771,23 +772,23 @@ function metadataPaths(ctx, entries, principal) {
     const catalog = entries.get(resource.catalogId ?? ancestors(ctx, resource).find(item => item.type === 'catalog')?.id)
     for (const path of candidates) {
       if (localIam(entry) && ['table', 'view', 'database', 'tableLink', 'databaseLink', 'udf', 'catalogLink'].includes(resource.type)) {
-        add(entry, path, '本账号 IAM 主体的适用对象权限派生 DESCRIBE。', path.action !== 'SELECT')
+        add(entry, path, msg('grant.objectDescribeFromPermission'), path.action !== 'SELECT')
       }
       if (localIam(entry) && ['table', 'view', 'tableLink'].includes(resource.type)
         && (['named', 'allTables'].includes(path.grant.selector.type) || path.partial === false && path.grant.selector.type === 'tagPolicy')) {
-        add(parent, path, '本账号表授权派生所在库可见性。', true)
+        add(parent, path, msg('grant.databaseVisibilityFromTablePermission'), true)
       }
       if (localIam(entry) && resource.type === 'database') {
-        add(catalog, path, '本账号库授权派生所属 Catalog 的 DESCRIBE。', true)
+        add(catalog, path, msg('grant.catalogDescribeFromDatabasePermission'), true)
       }
       if (resource.type === 'lfTag' && path.action === 'ASSOCIATE' || resource.type === 'lfTagExpression' && path.action === 'GRANT_WITH_LF_TAG_EXPRESSION') {
-        add(entry, path, '标签或表达式管理权限包含 DESCRIBE。', true)
+        add(entry, path, msg('grant.tagManagementImpliesDescribe'), true)
       }
     }
     for (const path of entry.paths.filter(path => path.action === 'DESCRIBE' && path.decision.status !== 'deny' && path.grant && !path.grant.condition)) {
-      if (localIam(entry) && resource.type === 'database') add(catalog, path, '本账号库 DESCRIBE 派生所属 Catalog 的 DESCRIBE。', true)
+      if (localIam(entry) && resource.type === 'database') add(catalog, path, msg('grant.catalogDescribeFromDatabaseDescribe'), true)
       if (localIam(entry) && ['table', 'view', 'tableLink'].includes(resource.type) && ['named', 'allTables'].includes(path.grant.selector.type)) {
-        add(parent, path, '本账号命名表 DESCRIBE 派生所在库可见性。', true)
+        add(parent, path, msg('grant.databaseVisibilityFromTableDescribe'), true)
       }
     }
   }
@@ -813,7 +814,7 @@ function shareForEntry(ctx, entry) {
   const proofs = paths.filter(path => path.share)
   const associatedShareIds = unique(proofs.filter(path => path.share.status === 'allow').flatMap(path => path.associatedShareIds))
   const complete = completeness(ctx.snapshot, 'shares', resource) === 'complete'
-  const fallback = result(complete ? 'deny' : 'unknown', 'R6', '缺少当前资源和接收账号的可用共享记录。', [resource.id, principal.id])
+  const fallback = result(complete ? 'deny' : 'unknown', 'R6', msg('grant.noResourceShare'), [resource.id, principal.id])
   const decision = every(resourceShareChecks(ctx, resource), any([...proofs.map(path => path.share),
     ...relevant.map(share => evaluateShare(share, resource, principal.account, { associated: associatedShareIds.includes(share.id) }))], fallback))
   return { ...decision, associatedShareIds }
@@ -864,7 +865,7 @@ function finishEntry(ctx, entry) {
   const allColumns = Array.isArray(resource.columns) && columns.every(column => selectable.has(column))
   const parameters = Object.fromEntries(Object.entries(resource.parameters ?? {}).filter(([key]) => allColumns || !key.startsWith('spark.sql.sources.schema')))
   if (columns.length && metadata.status === 'allow' && Object.keys(parameters).length !== Object.keys(resource.parameters ?? {}).length) {
-    metadata.evidence.push(...result('allow', 'R3', '部分或无列 SELECT 时剔除 Spark schema 属性，Avro schema 参数独立保留。', [resource.id], {
+    metadata.evidence.push(...result('allow', 'R3', msg('grant.partialSelectMetadata'), [resource.id], {
       sources: [{ url: docs + 'limitations.html' }],
     }).evidence)
   }
@@ -890,8 +891,8 @@ export function buildGrants(snapshot, principal, query = {}) {
   for (const resource of ctx.resources.values()) {
     const deleted = inactive(ctx, resource)
     const complete = completeness(snapshot, 'grants', resource) === 'complete'
-    const missing = result(deleted || complete ? 'deny' : 'unknown', 'R1', deleted ? '对象或 Glue 映射已删除。'
-      : complete ? '相关授权集合完整，未找到其它适用权限。' : '相关授权集合未标明完整，可能缺生产方或其它授权。', [principal.id, resource.id, deleted?.id], { kind: complete || deleted ? undefined : 'missingEvidence' })
+    const missing = result(deleted || complete ? 'deny' : 'unknown', 'R1', deleted ? msg('grant.deletedGlueObject')
+      : complete ? msg('grant.noPermissionInCompleteSnapshot') : msg('grant.incompleteGrantCollection'), [principal.id, resource.id, deleted?.id], { kind: complete || deleted ? undefined : 'missingEvidence' })
     entries.set(resource.id, {
       resource, principal, missing, permissions: Object.create(null), select: [], derived: [], ...tagsFor(ctx, resource),
       paths: pathsFor(ctx, resource, principal, query, grants), hybrid: hybridFor(ctx, resource, principal, query, grants),
@@ -917,30 +918,30 @@ function sourceScopeSharing(ctx, source, anchor, recipient, action, actor) {
   if (actor.account === anchor.account) return known('allow')
   const matched = [...ctx.resources.values()].filter(resource => !inactive(ctx, resource) && scopeMatch(ctx, source.selector, resource, source)?.decision.status === 'allow')
   return any(matched.map(resource => sharing(ctx, source, resource, recipient, action, false, actor.account)),
-    result('unknown', 'R6', '未采集可证明通配授权共享范围的对象。', [source.id, anchor.id]))
+    result('unknown', 'R6', msg('grant.wildcardShareScopeUnverified'), [source.id, anchor.id]))
 }
 
 function proposalAuth(ctx, actor, recipient, grant, action, anchor, entries, query) {
   const ids = [grant.id, actor.id, recipient.id, anchor?.id]
   const complete = completeness(ctx.snapshot, 'grants', anchor) === 'complete'
-  const absent = result(complete ? 'deny' : 'unknown', 'R5', '没有已知的适用可转授权限覆盖请求范围。', ids)
+  const absent = result(complete ? 'deny' : 'unknown', 'R5', msg('grant.regrantScopeNotCovered'), ids)
   const local = actor.account === anchor?.account
   const aggregate = aggregateTypes.includes(recipient.type) || ['IAMAllowedPrincipals', 'ALLIAMPrincipals'].includes(recipient.id)
   if (!local && (recipient.account !== actor.account || aggregate)) {
-    return result('deny', 'R6', '共享接收方仅可向本账号具体主体转授。', ids)
+    return result('deny', 'R6', msg('grant.regrantWithinRecipientAccount'), ids)
   }
   if (anchor && actor.admin === 'full' && local) {
     if (creationLineage(ctx, anchor) && (recipient.account !== actor.account || aggregate)) {
-      return result('deny', 'R6', '在共享库创建的表只可向己方账号内主体转授。', ids)
+      return result('deny', 'R6', msg('grant.sharedDbCreatedTableSameAccountRegrant'), ids)
     }
-    return result('allow', 'R5', '本账号数据湖管理员可以授予该对象权限，仍需通过独立 IAM 检查。', ids)
+    return result('allow', 'R5', msg('grant.adminMayProposeGrant'), ids)
   }
 
   const selector = grant.selector
   const sourceGrants = [...ctx.grants.values()].filter(source => source.effective !== false && !source.revoked && grantsOption(source, action))
   if (selector.type === 'tagPolicy') {
     const expression = expressionFor(ctx, selector)
-    if (!expression) return result('unknown', 'R2', '未采集拟议 LF-Tag 表达式的正文。', ids)
+    if (!expression) return result('unknown', 'R2', msg('grant.missingProposedTagExpression'), ids)
     const matches = []
     let hasCompleteSource = false
     for (const source of sourceGrants) {
@@ -954,7 +955,7 @@ function proposalAuth(ctx, actor, recipient, grant, action, anchor, entries, que
       if (!local && !isConsumer) continue
       const original = expressionFor(ctx, source.selector)
       if (!original) {
-        matches.push(result('unknown', 'R5', '未采集上游 LF-Tag 表达式。', [...ids, source.id]))
+        matches.push(result('unknown', 'R5', msg('grant.missingUpstreamTagExpression'), [...ids, source.id]))
         continue
       }
       if (!compareExpressions(original, expression, isConsumer)) continue
@@ -963,10 +964,10 @@ function proposalAuth(ctx, actor, recipient, grant, action, anchor, entries, que
         const expressionId = selector.expressionId ?? source.selector.expressionId ?? [...ctx.expressions.values()]
           .find(item => compareExpressions(savedExpression(item), expression, false))?.id
         checks.push(expressionId ? permission(entries.get(expressionId), 'GRANT_WITH_LF_TAG_EXPRESSION')
-          : result(complete ? 'deny' : 'unknown', 'R5', '缺少 GrantWithLFTagExpression 的独立证据。', [...ids, source.id]))
+          : result(complete ? 'deny' : 'unknown', 'R5', msg('grant.tagExpressionOptionUnverified'), [...ids, source.id]))
       }
       if (isConsumer) {
-        checks.push(result('allow', 'R6', '消费方管理员可转授原表达式或其子集，获权资源仍受上游表达式范围限制。', [...ids, source.id], {
+        checks.push(result('allow', 'R6', msg('grant.consumerTagExpressionSubset'), [...ids, source.id], {
           sources: [{ url: docs + 'regranting-shared-resources.html' }],
         }))
       }
@@ -984,12 +985,12 @@ function proposalAuth(ctx, actor, recipient, grant, action, anchor, entries, que
       if (!covers || source.condition || source.columns || source.filterId) continue
       const identity = principalMatch(ctx, source, actor, anchor, query, true)
       if (!identity) continue
-      matches.push(every(identity, sourceScopeSharing(ctx, source, anchor, ctx.principals.get(source.principalId), action, actor), result('allow', 'R5', '可转授的通配范围覆盖拟议通配范围。', [...ids, source.id])))
+      matches.push(every(identity, sourceScopeSharing(ctx, source, anchor, ctx.principals.get(source.principalId), action, actor), result('allow', 'R5', msg('grant.wildcardRegrantCoversProposal'), [...ids, source.id])))
     }
     return any([...matches, absent])
   }
 
-  if (!anchor || inactive(ctx, anchor)) return result('deny', 'R5', '拟议授权对应的 Glue 对象已删除。', ids)
+  if (!anchor || inactive(ctx, anchor)) return result('deny', 'R5', msg('grant.proposedGrantTargetDeleted'), ids)
   const entry = entries.get(anchor.id)
   if (!entry) return absent
   let paths = entry.paths.filter(path => path.action === action && (!grant.upstreamId || path.grant?.id === grant.upstreamId))
@@ -1023,7 +1024,7 @@ function shareVersion(ctx, resource, recipient, grant, action, operation) {
   const deny = modern && producer < 4 || v3 && producer < 3 || tagged && producer < 3 && consumer >= 3
   const unknown = needsVersion && !Number.isFinite(producer) || tagged && producer < 3 && !Number.isFinite(consumer)
   const status = deny ? 'deny' : unknown ? 'unknown' : 'allow'
-  return result(status, 'R6', '按拟议共享双方当前版本检查授权机制和资源类型。', ids, { sources: [{ url: docs + 'optimize-ram.html' }] })
+  return result(status, 'R6', msg('grant.checkShareVersions'), ids, { sources: [{ url: docs + 'optimize-ram.html' }] })
 }
 
 function validateProposal(ctx, grant, recipient, resource, targets) {
@@ -1033,34 +1034,34 @@ function validateProposal(ctx, grant, recipient, resource, targets) {
   const type = grant.selector.type === 'named' ? resource.type : grant.selector.resourceType ?? 'table'
   const allowed = [...(permissions[type] ?? []), 'ALL', ...(catalogTypes.includes(type) ? catalogPermissions : [])]
   const checks = []
-  const append = (status, rule, message, details) => checks.push(result(status, rule, message, ids, details))
+  const append = (status, rule, descriptor, details) => checks.push(result(status, rule, descriptor, ids, details))
   if (recipient.id === 'IAMAllowedPrincipals' && (targets.some(target => target.type === 'table' && isDatashare(ctx, target))
     || grant.selector.type === 'allTables' && isDatashare(ctx, resource))) {
-    append('deny', 'R7', 'Redshift datashare 联邦表禁止授予 IAMAllowedPrincipals。', { sources: [datashareSource] })
+    append('deny', 'R7', msg('grant.proposedDatashareIamAllowedPrincipals'), { sources: [datashareSource] })
   }
   if (requested.some(action => !allowed.includes(action)) || grantable.some(action => !requested.includes(action) && !requested.includes('ALL'))) {
-    append('deny', 'R1', '拟议权限或 grant option 不适用于该资源类型。')
+    append('deny', 'R1', msg('grant.invalidProposedPermission'))
   }
   if (requested.includes('SUPER_USER') && (resource.defaultCatalog === true || type !== 'catalog' || recipient.account !== resource.account || aggregateTypes.includes(recipient.type))) {
-    append('deny', 'R1', 'SUPER_USER 仅可授予指定本账号主体的非默认 Catalog。')
+    append('deny', 'R1', msg('grant.superUserCatalogOnly'))
   }
   if (grant.condition && (grantable.length || grant.selector.type === 'tagPolicy' || recipient.type === 'identityCenter')) {
-    append('deny', 'R5', 'ABAC 不支持在 LF-Tag 策略或 Identity Center 上授权，也不支持 grant option。')
+    append('deny', 'R5', msg('grant.proposedAbacUnsupported'))
   }
   if (grant.selector.type === 'tagPolicy' && !expressionFor(ctx, grant.selector)) {
-    append('unknown', 'R2', '未采集可用的 LF-Tag 表达式正文。')
+    append('unknown', 'R2', msg('grant.invalidProposedTagExpression'))
   }
   if ((grant.columns || grant.filterId) && (grant.selector.type !== 'named' || requested.some(action => action !== 'SELECT'))) {
-    append('deny', 'R4', '列或数据过滤器选择器仅用于命名表 SELECT。')
+    append('deny', 'R4', msg('grant.filteredGrantOnlyNamedSelect'))
   }
   if (recipient.type === 'udf' && (grant.columns || grant.filterId || requested.some(action => action !== 'SELECT'))) {
-    append('deny', 'R5', 'UDF 主体的自定义表授权仅支持全表 SELECT。')
+    append('deny', 'R5', msg('grant.udfPrincipalFullSelectOnly'))
   }
   const filter = ctx.filters.get(grant.filterId)
-  if (grant.filterId && !filter) append('unknown', 'R4', '未采集拟议授权引用的过滤器。')
+  if (grant.filterId && !filter) append('unknown', 'R4', msg('grant.missingProposedGrantFilter'))
   if (grantable.includes('SELECT')) {
-    if (grant.columns?.exclude || filter?.columns?.exclude) append('deny', 'R5', '列排除清单不能带 grant option。')
-    else if (grant.columns?.include || filter?.columns?.include) append('unknown', 'R5', '列包含清单的 grant option 存在 AWS 文档冲突。', { kind: 'documentConflict', sources: includeConflict })
+    if (grant.columns?.exclude || filter?.columns?.exclude) append('deny', 'R5', msg('grant.excludedColumnGrantOption'))
+    else if (grant.columns?.include || filter?.columns?.include) append('unknown', 'R5', msg('grant.columnGrantOptionConflict'), { kind: 'documentConflict', sources: includeConflict })
   }
   const tableCandidates = targets.filter(target => target.type === 'table')
   if (requested.some(action => ['SELECT', 'DESCRIBE', 'ALL', ...mutations].includes(action)) && tableCandidates.length) {
@@ -1077,16 +1078,16 @@ function validateProposal(ctx, grant, recipient, resource, targets) {
         : proposesBlocker && path.grant?.selector.type === 'named' && path.action === 'SELECT' && path.partial))
       if (conflict.length) {
         const active = any(conflict.map(path => path.decision))
-        if (active.status !== 'deny') append(active.status === 'allow' ? 'deny' : 'unknown', 'R4', '受让人当前命名授权与拟议部分列或表管理权限冲突。')
+        if (active.status !== 'deny') append(active.status === 'allow' ? 'deny' : 'unknown', 'R4', msg('grant.proposedTableColumnConflict'))
       }
       if (grant.filterId) {
         const used = new Set(paths.filter(path => path.action === 'SELECT' && path.grant?.principalId === recipient.id && path.grant.filterId
           && path.decision.status === 'allow').map(path => path.grant.filterId))
-        if (!used.has(grant.filterId) && used.size >= 100) append('deny', 'R4', '该表对同一主体的数据过滤器授权最多 100 个。')
+        if (!used.has(grant.filterId) && used.size >= 100) append('deny', 'R4', msg('grant.dataFilterLimit'))
       }
     }
   } else if (grant.filterId && resource.type !== 'table') {
-    append('deny', 'R4', '视图、资源链接及其它非表资源不能作为数据过滤器目标。')
+    append('deny', 'R4', msg('grant.dataFilterRequiresTable'))
   }
   return every(...checks)
 }
@@ -1101,16 +1102,16 @@ export function evaluateGrant(snapshot, principal, operation, entries, query = {
     selector: input.selector ?? (input.targetId ? { type: 'named', resourceId: input.targetId } : undefined),
   }
   if (!grant?.selector || !grant.principalId || !actions(grant.permissions).length) {
-    return result('unknown', 'R5', '未提供拟议授予的受让主体、选择器或权限。')
+    return result('unknown', 'R5', msg('grant.proposalMissingInputs'))
   }
   includePrincipal(ctx.principals, principal)
   const selector = grant.selector
   const recipient = ctx.principals.get(grant.principalId) ?? (/^\d{12}$/.test(grant.principalId) ? { id: grant.principalId, account: grant.principalId, type: 'account' }
     : ['ALLPrincipals', 'ALLIAMPrincipals', 'IAMAllowedPrincipals'].includes(grant.principalId) ? { id: grant.principalId, account: principal.account, type: 'virtual' } : null)
-  if (!recipient) return result('unknown', 'R5', '受让主体的账号或类型未采集。', [grant.id, grant.principalId])
+  if (!recipient) return result('unknown', 'R5', msg('grant.recipientIdentityUnverified'), [grant.id, grant.principalId])
   const anchor = ctx.resources.get(selector.resourceId ?? selector.databaseId ?? selector.catalogId
     ?? ctx.expressions.get(selector.expressionId)?.catalogId)
-  if (!anchor) return result('unknown', 'R5', '拟议授权没有可定位的组织、区域或资源范围锚点。', [grant.id, selector.resourceId, selector.databaseId, selector.catalogId])
+  if (!anchor) return result('unknown', 'R5', msg('grant.proposalScopeUnresolved'), [grant.id, selector.resourceId, selector.databaseId, selector.catalogId])
   const targets = selector.type === 'named' ? [anchor] : [...ctx.resources.values()].filter(resource => scopeMatch(ctx, selector, resource, grant))
   const checkTarget = selector.type === 'named' ? anchor
     : targets.find(target => [target, ...ancestors(ctx, target)].some(item => item.federation || resourceRegistration(ctx, item).mode === 'hybrid'))
@@ -1128,7 +1129,7 @@ export function evaluateGrant(snapshot, principal, operation, entries, query = {
     checks.push(proposalAuth(ctx, principal, recipient, grant, action, anchor, entries ?? buildGrants(snapshot, principal, query), query))
   }
   if (!checks.some(check => check.status === 'deny')) {
-    checks.push(result('allow', 'R5', 'LF 转授资格已按拟议范围求值，请求级 IAM 另行检查。', [grant.id, anchor.id]))
+    checks.push(result('allow', 'R5', msg('grant.proposalEligibilityEvaluated'), [grant.id, anchor.id]))
   }
   return every(...checks)
 }

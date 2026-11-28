@@ -4,6 +4,8 @@
 
 页面加载后可离线计算。快照和结果留在页面内存，可导出 JSON。添加数据前可用「导出快照」保存现有输入。
 
+界面支持简体中文、英文和日文。首次使用时按浏览器语言偏好选择，未匹配时使用英文。此后只在本地保存手动选择的语言。自定义资源和主体的名称可通过 `lang` 指定字形，例如 `zh-CN` 或 `ja`。AWS 文档引用保留英文原文。
+
 ## 本地运行
 
 项目通过 `mise.toml` 固定 Node 24.16.0。HTML、CSS 和 ES modules 均位于 `site/`。
@@ -56,4 +58,4 @@ IAM 快照每条记录对应一个具体步骤。预设的专用 `scope` 可在�
 
 RLS 动态变量从 `context.attributes` 取值，例 `{"context.iam.department":"sales"}`。`null` 表示已知不存在，省略表示未采集。超出内置 RLS 求值范围的子查询或函数可使用带 `id`、`principalId`、`resourceId`、`mode`、`predicate`、`sampleIndex` 与 `status` 的 `context.predicateResults` 请求级证据。引擎、身份集成、KMS、端点、RAM 和存储状态也可由输入证据补全。
 
-导出的结果用 `ruleVersion` 记录规则版本，状态值为 `allow`、`deny`、`unknown`、`notApplicable`。权限的 `grantable.scopes` 保留各路径的状态、列和行条件、受让人范围及待检查的 IAM。展开操作步骤可查看决定性证据和不确定原因。
+导出的结果用 `ruleVersion` 记录规则版本，状态值为 `allow`、`deny`、`unknown`、`notApplicable`。权限的 `grantable.scopes` 保留各路径的状态、列和行条件、受让人范围及待检查的 IAM。证据用 `code` 和 `params` 表达原因，界面按所选语言显示。展开操作步骤可查看决定性证据和不确定原因。
