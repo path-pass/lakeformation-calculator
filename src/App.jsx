@@ -4,7 +4,7 @@ import { demoSnapshot } from '../site/demo.mjs';
 import { DiagnosticError, msg } from '../site/diagnostics.mjs';
 import { useI18n } from './i18n.jsx';
 import { requestWork, issuesOf, download, applyGroup } from './work.js';
-import { buildRequest, clearMissing, defaultQuestion, dropObservations, questionProblems, resultKey } from './model/question.js';
+import { buildRequest, clearMissing, defaultQuestion, dropObservations, questionProblems, resultKey, rowObservationFields } from './model/question.js';
 import { createScenarioWriter } from './model/scenario-writes.js';
 import { TopBar } from './components/TopBar.jsx';
 import { AskPage } from './components/AskPage.jsx';
@@ -103,7 +103,11 @@ export function App({ locale, onLocale }) {
     }
   }, [writer, stale]);
   /** Apply a patch, computed from the scenario the edit starts from, to some snapshot keys. */
-  const writeGroup = useCallback((keys, patch) => writeScenario(snapshot => applyGroup(snapshot, keys, patch(snapshot))), [writeScenario]);
+  // Changing sample rows also ends the per-row observations of the request: they were made for the old rows.
+  const writeGroup = useCallback((keys, patch) => writeScenario(snapshot => applyGroup(snapshot, keys, patch(snapshot)), snapshot => {
+    updateScenario(snapshot);
+    if (keys.includes('samples')) setQuestion(previous => dropObservations(previous, rowObservationFields));
+  }), [writeScenario]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /**
    * Every replacement of the whole scenario (example, blank, file import, whole JSON) goes through here.
@@ -178,7 +182,7 @@ export function App({ locale, onLocale }) {
         onApply={async (text, signal) => {
           // An edited whole scenario keeps the selections (deleted ones show as deleted) but not the old observations.
           // Closing the dialog aborts the request, so a cancelled application never applies.
-          if (await replaceScenario((current, abort) => requestWork('parse', { text }, abort), { question: dropObservations, signal })) setJsonOpen(false);
+          if (await replaceScenario((current, abort) => requestWork('parse', { text }, abort), { question: previous => dropObservations(previous), signal })) setJsonOpen(false);
         }} />
       <Modal opened={!!replace} onClose={() => setReplace(undefined)} title={t('app.replace.title')} lockScroll={false}>
         <Text>{t('app.replace.body')}</Text>

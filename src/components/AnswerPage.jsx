@@ -57,6 +57,11 @@ export function AnswerPage({ scenario, question, setQuestion, answer, onRetry, o
   const source = useMemo(() => result && question.kind === 'op' && spec.columns ? sourceRequest(result) : null,
     [result, question.kind, spec.columns]);
   const hasSource = !!source;
+  // When a new result has no source data view any more (for example the table now goes through IAM), the source
+  // tab disappears; the answer then falls back to the operation, which says why.
+  useEffect(() => {
+    if (ready && tab === 'source' && !hasSource) setTab('op');
+  }, [ready, tab, hasSource]);
 
   const copy = async () => {
     try { await copyReasons(result, tm); setCopyState('ok'); } catch { setCopyState('denied'); }
@@ -376,7 +381,7 @@ function OperationAnswer({ result, question, snapshot, source, onSource }) {
       {source && (
         <div className="see">
           {sourceSummary && sourceSummary.limited.length
-            ? <span>{t('app.op.sourceLimited', { table: resourceLabel(snapshot, source.tableId), column: sourceSummary.limited[0].name, predicate: sourceSummary.limited[0].predicate })}</span>
+            ? <span>{sourceLine(sourceSummary.limited[0], resourceLabel(snapshot, source.tableId), t)}</span>
             : <span>{t('app.op.sourceAs', { principal: principalLabel(snapshot, source.actor), table: resourceLabel(snapshot, source.tableId) })}</span>}
           <Button variant="subtle" size="compact-sm" onClick={onSource}>{t('app.op.sourceOpen')}</Button>
         </div>
@@ -422,6 +427,28 @@ function OperationAnswer({ result, question, snapshot, source, onSource }) {
   );
 }
 
+/** The operation's one-line summary of a limited source column, with the certainty the calculation gave it. */
+function sourceLine(column, table, t) {
+  if (column.scope.kind === 'someRowsUnknown') {
+    return column.scope.predicate
+      ? t('app.op.sourceLimitedUncertain', { table, column: column.name, predicate: column.scope.predicate })
+      : t('app.op.sourceRowsUncertain', { table, column: column.name });
+  }
+  return t('app.op.sourceLimited', { table, column: column.name, predicate: column.predicate });
+}
+
+/**
+ * Why the source goes through IAM, from the registration evidence the calculation records for the table:
+ * not registered with Lake Formation, or hybrid access mode without an opt-in. Otherwise only the path is named.
+ */
+function iamReasonCode(result) {
+  const table = result.resources?.find(item => item.resource.id === result.operation.targetId);
+  const codes = new Set((table?.hybrid?.evidence ?? []).map(item => item?.code));
+  if (codes.has('fact.registrationUnregistered')) return 'app.op.sourceIamUnregistered';
+  if (codes.has('fact.registrationHybrid')) return 'app.op.sourceIamHybrid';
+  return 'app.op.sourceIam';
+}
+
 /** Why the source table's data view is not offered, in the calculation's terms. */
 function SourceUnavailable({ result, view, snapshot }) {
   const { t, tm } = useI18n();
@@ -433,7 +460,7 @@ function SourceUnavailable({ result, view, snapshot }) {
     <div className="see">
       {why.kind === 'identity' && <span>{t('app.op.sourceActorUnknown')}{why.reason && <> {tm(why.reason)}</>}</span>}
       {why.kind === 'target' && <span>{t('app.op.sourceTargetUnresolved', { table })}</span>}
-      {why.kind === 'iam' && <span>{t('app.op.sourceIam', { table })}</span>}
+      {why.kind === 'iam' && <span>{t(iamReasonCode(result), { table })}</span>}
       {why.kind === 'accessUnknown' && <span>{t('app.op.sourceAccessUnknown', { table })}</span>}
       {['iam', 'accessUnknown'].includes(why.kind) && step && <StatusBadge status={step.status} label={t('ui.step.source') + ' · ' + t('app.status.' + step.status)} />}
     </div>

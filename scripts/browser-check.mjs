@@ -584,7 +584,7 @@ try {
         evidence: { resultConfiguration: { id: 'synthetic-managed-results', status: 'allow' } } } });
       assert.equal(await opTitle(), text('app.op.title.query.allow'));
       assert.equal(await page.eval(`!!__find('[role=tab]', ${JSON.stringify(text('app.answer.tab.source', { table: 'retail.orders' }))})`), false, 'no Lake Formation data view');
-      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceIam', { table: 'retail.orders' }))})`));
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceIamHybrid', { table: 'retail.orders' }))})`));
     },
     // u113#10 P3-1 / #12 P2-1: undetermined rows are never shown as the whole table.
     async undeterminedRows() {
@@ -618,6 +618,99 @@ try {
       await opTitle();
       assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceTargetUnresolved', { table: 'dangling_orders' }))})`), 'the target problem is named');
       assert.equal(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceActorUnknown'))})`), false, 'no claim of an unknown identity');
+    },
+    // u113#14 P2-1: editing a sample row ends the observation made for the old row.
+    async sampleEditDropsRowObservation() {
+      const predicate = 'EXISTS (SELECT 1 FROM retail.products)';
+      await loadScenario(rlsScenario({ predicate, referenceTableIds: ['products'], status: 'VALID' }, [{ id: '1', region: 'US', total: '2.00' }]));
+      await page.button(text('app.kind.op'));
+      await page.button('▸ ' + text('app.ask.more'));
+      const current = JSON.parse(await page.eval(`${requestBox}.value`));
+      current.context = { predicateResults: [{ id: 'old-sample-allow', principalId: 'analyst', resourceId: 'orders', mode: 'RLS', predicate, sampleIndex: 0, status: 'allow' }] };
+      await setRequest(current);
+      const cell = 'document.querySelector("table.vis tbody tr td:nth-child(2)")';
+      const readCell = async () => {
+        await opTitle();
+        await page.button(text('app.op.sourceOpen'));
+        await page.waitFor(`${cell}?.className`, 'the source sample');
+        return page.eval(`[${cell}.textContent, ${cell}.className]`);
+      };
+      assert.deepEqual(await readCell(), ['1', 'c-allow'], 'the observation applies to the row it was made for');
+      await section('samples', 1);
+      await page.choose(text('app.col.table'), 'retail.orders');
+      const idInput = `__find('input[aria-label=${JSON.stringify(text('app.samples.cell', { row: 1, column: 'id' }))}]')`;
+      await page.waitFor(`${idInput}?.value`, 'the sample editor');
+      await page.eval(`__set(${idInput}, '2')`);
+      await page.button(text('app.samples.save'));
+      await page.idle();
+      await step('2 ' + text('app.step.ask'));
+      if (!await page.eval(`!!${requestBox}`)) await page.button('▸ ' + text('app.ask.more'));
+      assert.doesNotMatch(await page.eval(`${requestBox}.value`), /old-sample-allow/);
+      const edited = await readCell();
+      assert.equal(edited[1], 'c-unknown', 'the edited row is undetermined without an observation: ' + JSON.stringify(edited));
+      assert.equal((await page.exportedScenario()).samples.orders[0].id, '2');
+    },
+    // u113#14 P2-2: the UDF slot owns the target; databaseId and name in the request JSON cannot reroute it.
+    async udfSlotOwnsTarget() {
+      const scenario = structuredClone(demoSnapshot);
+      scenario.resources.push(
+        { ...synthetic, id: 'selected-udf', name: 'selected_udf', type: 'udf', parentId: 'retail', governanceMode: 'LAKE_FORMATION' },
+        { ...synthetic, id: 'different-udf', name: 'different_udf', type: 'udf', parentId: 'retail', governanceMode: 'NONE' },
+        { ...synthetic, id: 'retail-link', name: 'retail_link', type: 'databaseLink', parentId: 'catalog', targetId: 'retail' },
+      );
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await page.choose(text('app.slot.operation'), text('ui.ops.EmrExecuteUdf'));
+      await page.choose(text('app.slot.target'), 'selected_udf');
+      await setRequest({ operation: { engine: 'emrEc2', engineVersion: '8.2', mode: 'fta', executionPrincipalId: 'analyst', databaseId: 'retail-link', name: 'different_udf' } });
+      await opTitle();
+      await page.eval('window.__check.downloads.length = 0');
+      await page.button(text('app.menu.label'));
+      await page.button(text('app.menu.exportResult'));
+      const result = JSON.parse(await page.waitFor('window.__check.downloads[0]?.blob.text()', 'the exported result'));
+      assert.deepEqual([result.query.operation.databaseId, result.query.operation.name, result.operation.targetId], [undefined, undefined, 'selected-udf']);
+    },
+    // u113#14 P3-1: the operation's source summary carries the same uncertainty as the source grid.
+    async operationSummaryUncertainty() {
+      await loadScenario(rlsScenario({ predicate: 'TRUE' }));
+      await page.button(text('app.kind.op'));
+      await opTitle();
+      const summary = await page.eval("document.querySelector('.see').textContent");
+      assert.ok(summary.includes(text('app.op.sourceRowsUncertain', { table: 'retail.orders', column: 'id' })), summary);
+      await page.button(text('app.op.sourceOpen'));
+      assert.equal(await page.waitFor("document.getElementById('verdict-title')?.textContent", 'the source verdict'), text('app.data.title.partialUncertain'));
+    },
+    // u113#14 P3-2: a condition on a request time the request lacks is undetermined even without samples.
+    async requestTimeWithoutSamples() {
+      await loadScenario(rlsScenario({ predicate: "CURRENT_DATE = DATE '2026-01-01'", status: 'VALID' }));
+      assert.equal(await dataTitle(), text('app.data.title.partialUncertain'));
+    },
+    // u113#14 P3-3: when the source tab disappears with a new result, the operation answer is shown instead of nothing.
+    async sourceTabFallsBack() {
+      await page.button(text('app.kind.op'));
+      await opTitle();
+      await page.button(text('app.op.sourceOpen'));
+      await page.waitFor("!!document.querySelector('table.vis')", 'the source grid');
+      const scenario = structuredClone(demoSnapshot);
+      Object.assign(scenario.resources.find(item => item.id === 'orders'), { registration: 'hybrid', iamAllowedPrincipals: true });
+      scenario.locations[0].mode = 'hybrid';
+      scenario.grants = scenario.grants.filter(item => !['g-orders-id', 'g-orders-totals'].includes(item.id));
+      await loadScenario(scenario);
+      await page.waitFor("!!document.getElementById('op-title')", 'the operation answer after the source tab is gone');
+      assert.equal(await page.eval(`__find('[role=tab][aria-selected=true]')?.textContent`), text('app.answer.tab.op'));
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceIamHybrid', { table: 'retail.orders' }))})`), 'it says why');
+    },
+    // u113#14 P3-4: an unregistered table is checked with IAM and is not described as hybrid access.
+    async unregisteredIam() {
+      const scenario = structuredClone(demoSnapshot);
+      Object.assign(scenario.resources.find(item => item.id === 'orders'), { registration: 'unregistered', iamAllowedPrincipals: true });
+      scenario.locations[0].mode = 'unregistered';
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await opTitle();
+      const summary = await page.eval("[...document.querySelectorAll('.see')].map(item => item.textContent).join(' ')");
+      assert.ok(summary.includes(text('app.op.sourceIamUnregistered', { table: 'retail.orders' })), summary);
+      assert.doesNotMatch(summary, /hybrid/i);
     },
     // At 360 px the page itself never scrolls sideways; wide tables scroll inside their own box.
     async narrowLayout() {

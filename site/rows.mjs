@@ -804,14 +804,31 @@ function compileTree(node, mode, expected) {
   }
 }
 
-// Constructs the evaluator never computes itself: each row then needs an observation from the request
-// (context.predicateResults), so the rows the condition selects are not known from the scenario alone.
-function needsObservation(node) {
-  if (!node || typeof node !== 'object') return false;
-  if (Array.isArray(node)) return node.some(needsObservation);
-  if (node.kind === 'subquery') return true;
-  if (node.kind === 'function' && (['MIN', 'MAX', 'EXTRACT', 'CAST'].includes(node.fn) || node.direction)) return true;
-  return Object.values(node).some(value => typeof value === 'object' && needsObservation(value));
+// What a condition needs besides the row itself. `observation`: constructs the evaluator never computes, so each
+// row needs an observation from the request (context.predicateResults). `today` and `attributes`: request-level
+// facts (the request time, dynamic attributes) that decide the rows for every sample alike.
+function predicateNeeds(tree) {
+  const needs = { observation: false, today: false, attributes: new Set() };
+  (function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.kind === 'subquery') needs.observation = true;
+    if (node.kind === 'function' && (['MIN', 'MAX', 'EXTRACT', 'CAST'].includes(node.fn) || node.direction)) needs.observation = true;
+    if (node.kind === 'today') needs.today = true;
+    if (node.kind === 'attribute') needs.attributes.add(node.key);
+    for (const value of Object.values(node)) if (value && typeof value === 'object') walk(value);
+  })(tree);
+  return needs;
+}
+
+const knownRequestTime = time => typeof time === 'string' && /(?:Z|[+-]\d\d:\d\d)$/i.test(time) && !Number.isNaN(new Date(time).valueOf());
+
+/** Whether the request lacks a request-level fact the condition depends on, so its rows cannot be decided at all. */
+function missingRequestFact(needs, request) {
+  if (!request || !needs) return false;
+  const context = request.context ?? {};
+  if (needs.today && !knownRequestTime(context.requestTime)) return true;
+  return [...needs.attributes].some(key => lookupRequestAttribute(request.principal, context, key).status === 'uncollected');
 }
 
 function compilePredicate(text, resource, mode, recordId) {
@@ -849,7 +866,7 @@ function compilePredicate(text, resource, mode, recordId) {
       throw new PredicateIssue(msg('row.dcfComparisonRequired'));
     }
     return {
-      ...parsed, status: 'allow', evidence: [], observationRequired: needsObservation(parsed.tree),
+      ...parsed, status: 'allow', evidence: [], needs: predicateNeeds(parsed.tree),
       evaluate(row, options) {
         const state = { ...options, row, issues: [] };
         let bits;
@@ -920,12 +937,13 @@ function ranges(operator, parts) {
   };
 }
 
-function predicateRange(text, resource, mode, extra, recordId) {
+function predicateRange(text, resource, mode, extra, recordId, request) {
   const compiled = compilePredicate(text, resource, mode, recordId);
   return {
     text,
-    // A condition that cannot be used, or that needs an observation for every row, leaves its rows undetermined.
-    uncertain: compiled.status !== 'allow' || compiled.observationRequired === true,
+    // A condition that cannot be used, needs an observation for every row, or depends on a request-level fact
+    // the request does not carry leaves its rows undetermined, with or without sample rows.
+    uncertain: compiled.status !== 'allow' || compiled.needs?.observation === true || missingRequestFact(compiled.needs, request),
     evidence: [...extra, ...compiled.evidence],
     evaluate(row, options) {
       const matching = Array.isArray(options.predicateResults) ? options.predicateResults.filter(record =>
@@ -1026,7 +1044,7 @@ export function validateAttachmentColumns(policy, resource, { lateBound = false 
   return { status: 'allow' };
 }
 
-function attachedPolicy(snapshot, resource, attachment) {
+function attachedPolicy(snapshot, resource, attachment, request) {
   const policy = snapshot.rlsPolicies?.find(candidate => candidate.id === attachment.policyId);
   const records = [resource.id, attachment.id, attachment.policyId, attachment.shareId, ...(policy?.referenceTableIds ?? [])].filter(Boolean);
   const note = (diagnostic, kind = 'documented', extra = []) =>
@@ -1054,7 +1072,7 @@ function attachedPolicy(snapshot, resource, attachment) {
     return knownRange(schema.status, [note(msg(schema.code, schema.params), schema.kind)], schema.status === 'unknown' ? policy.predicate : undefined);
   }
   const active = evidence('rls:active', 'R9', msg('row.attachmentActive', { attachment: attachment.id }), RLS_ABOUT, 'documented', records);
-  return predicateRange(policy.predicate, resource, 'RLS', [active], policy.id);
+  return predicateRange(policy.predicate, resource, 'RLS', [active], policy.id, request);
 }
 
 function applicableRls(snapshot, principal, entry, context, expressions, resources) {
@@ -1068,7 +1086,7 @@ function applicableRls(snapshot, principal, entry, context, expressions, resourc
     if (status === 'deny') continue;
     const route = !crossAccount ? 'local' : attachment.account === principal.account ? 'consumer'
       : attachment.scope?.type === 'principal' ? 'direct' : 'producer';
-    if (status === 'allow') groups[route].push(attachedPolicy(snapshot, resource, attachment));
+    if (status === 'allow') groups[route].push(attachedPolicy(snapshot, resource, attachment, { principal, context }));
     else possible[route].push(knownRange('unknown', [
       evidence('rls:scope', 'R9', msg('row.attachmentScopeUnknown', { attachment: attachment.id }),
         RLS_ABOUT, 'missingEvidence', [resource.id, attachment.id]),
@@ -1123,12 +1141,12 @@ export function isOrdinaryAthenaView(resource) {
   return resource?.type === 'view' && ['athena', 'invoker', 'athenaInvoker'].includes(resource.viewType);
 }
 
-function viewRange(resource) {
+function viewRange(resource, request) {
   if (!isOrdinaryAthenaView(resource)) return undefined;
   const note = evidence('view:rows', 'R9',
     msg(resource.viewPredicate || resource.viewRangeKnown ? 'row.athenaViewRangeKnown' : 'row.athenaViewRangeUnknown'),
     ATHENA_VIEW, resource.viewPredicate || resource.viewRangeKnown ? 'documented' : 'missingEvidence', [resource.id]);
-  if (resource.viewPredicate) return predicateRange(resource.viewPredicate, resource, 'RLS', [note]);
+  if (resource.viewPredicate) return predicateRange(resource.viewPredicate, resource, 'RLS', [note], undefined, request);
   return knownRange(resource.viewRangeKnown === true ? 'allow' : 'unknown', [note]);
 }
 
@@ -1143,12 +1161,12 @@ export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = 
     : catalogIdFor(resource, resources);
   const rlsEntry = catalogId === resource.catalogId ? entry : { ...entry, resource: { ...resource, catalogId } };
   const rls = bypass ? { status: 'absent' } : applicableRls(snapshot, principal, rlsEntry, context, expressions ?? savedExpressionRecords(snapshot), resources);
-  const view = viewRange(resource);
+  const view = viewRange(resource, { principal, context });
   const missing = typeof entry.missing === 'string' ? decision(entry.missing) : entry.missing ?? decision('unknown');
   const prepared = select.map(path => {
     const predicates = ignoreDcf ? [] : path.predicates ?? [];
     const base = predicates.length ? ranges('AND', predicates.map((text, index) =>
-      predicateRange(text, resource, 'DCF', path.evidence ?? [], path.predicateSources?.[index])))
+      predicateRange(text, resource, 'DCF', path.evidence ?? [], path.predicateSources?.[index], { principal, context })))
       : knownRange('allow', path.evidence);
     let effective = base;
     if (rls.range) {

@@ -164,7 +164,7 @@ export function buildRequest(question, snapshot) {
   const spec = operationSpec[type] ?? operationSpec.custom;
   const extra = readRequestJson(question.op.requestJson);
   // Observations dropped while the draft could not be read stay dropped once it can.
-  if (question.op.observationsDropped) stripObservations(extra);
+  if (question.op.observationsDropped) stripObservations(extra, question.op.observationsDropped);
   const apiType = spec.apiFromJson ? extra.operation.type : type;
   if (typeof apiType !== 'string' || !apiName.test(apiType)) throw new DiagnosticError(msg('app.ask.apiNameMissing'));
   const operation = { type: apiType, ...extra.operation, type: apiType };
@@ -188,7 +188,10 @@ export function buildRequest(question, snapshot) {
 
 function slotKeys(spec) {
   const databaseTarget = spec.target?.every(type => ['database', 'databaseLink'].includes(type));
+  // A UDF is found again from databaseId (a database link) and name, so the UDF slot owns those keys too.
+  const udfTarget = spec.target?.includes('udf');
   return [
+    ...(udfTarget ? ['databaseId', 'name'] : []),
     // targetIds is the batch form the calculation reads before targetId, so a single-target slot removes it too;
     // a database slot also owns databaseId, and an S3 path slot owns the object ARN checked for that path.
     ...(spec.target ? ['targetId', 'targetIds'] : []), ...(databaseTarget ? ['databaseId'] : []),
@@ -202,10 +205,12 @@ function slotKeys(spec) {
  * another identity, target or scenario. Ordinary parameters such as context.attributes stay.
  */
 export const observationFields = { operation: ['evidence'], context: ['predicateResults', 'attachmentMatches'] };
+/** Observations recorded per sample row: they belong to the sample rows they were made for. */
+export const rowObservationFields = { context: ['predicateResults'] };
 
-function stripObservations(request) {
+function stripObservations(request, fields = observationFields) {
   let found = false;
-  for (const [part, keys] of Object.entries(observationFields)) {
+  for (const [part, keys] of Object.entries(fields)) {
     const value = request?.[part];
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
     for (const key of keys) if (Object.hasOwn(value, key)) { delete value[key]; found = true; }
@@ -213,16 +218,26 @@ function stripObservations(request) {
   return found;
 }
 
+function unionFields(a, b) {
+  const out = {};
+  for (const fields of [a, b]) {
+    for (const [part, keys] of Object.entries(fields ?? {})) out[part] = [...new Set([...(out[part] ?? []), ...keys])];
+  }
+  return out;
+}
+
 /**
- * The question without observations. A draft that cannot be read yet keeps its text and is marked, so the
- * observations are removed as soon as it can be read and never reach a calculation before that.
+ * The question without observations (all of them, or only `fields`). A draft that cannot be read yet keeps its
+ * text and is marked with what to remove, so those observations go as soon as it can be read and never reach a
+ * calculation before that.
  */
-export function dropObservations(question) {
+export function dropObservations(question, fields = observationFields) {
+  const pending = unionFields(question.op.observationsDropped, fields);
   let value;
   try { value = JSON.parse(question.op.requestJson); } catch {
-    return { ...question, op: { ...question.op, observationsDropped: true } };
+    return { ...question, op: { ...question.op, observationsDropped: pending } };
   }
-  const changed = stripObservations(value);
+  const changed = stripObservations(value, pending);
   const { observationsDropped, ...op } = question.op;
   return { ...question, op: { ...op, requestJson: changed ? JSON.stringify(value, null, 2) : question.op.requestJson } };
 }
@@ -240,7 +255,8 @@ export function reviseQuestion(previous, next) {
     const { observationsDropped, ...op } = next.op;
     return { ...next, op: { ...op, requestJson: next.op.type === 'custom' ? emptyCustomJson : emptyRequestJson } };
   }
-  if (next.op.observationsDropped || scopeFields.some(field => field(previous) !== field(next))) return dropObservations(next);
+  if (scopeFields.some(field => field(previous) !== field(next))) return dropObservations(next);
+  if (next.op.observationsDropped) return dropObservations(next, next.op.observationsDropped);
   return next;
 }
 

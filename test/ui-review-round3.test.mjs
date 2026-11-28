@@ -9,7 +9,7 @@ import { messages } from '../site/i18n.mjs';
 import { tableView } from '../src/model/table-view.js';
 import { overview } from '../src/model/overview.js';
 import { operationView, sourceRequest, sourceUnavailable } from '../src/model/operation-view.js';
-import { buildRequest, clearMissing, defaultQuestion, dropObservations, reviseQuestion } from '../src/model/question.js';
+import { buildRequest, clearMissing, defaultQuestion, dropObservations, observationFields, reviseQuestion } from '../src/model/question.js';
 import { createScenarioWriter } from '../src/model/scenario-writes.js';
 
 const scope = { account: '111122223333', region: 'ap-northeast-1' };
@@ -43,7 +43,7 @@ test('u113#10 P2-2 / #11 P2-1: replacing the scenario drops every observation, a
   // An unfinished draft keeps its text but is marked; repairing it removes the observations before any calculation.
   const draft = JSON.stringify(request).slice(0, -1);
   const replaced = dropObservations(opQuestion({ requestJson: draft }));
-  assert.deepEqual([replaced.op.requestJson, replaced.op.observationsDropped], [draft, true]);
+  assert.deepEqual([replaced.op.requestJson, replaced.op.observationsDropped], [draft, observationFields]);
   assert.throws(() => buildRequest(replaced, clone()));
   const repaired = reviseQuestion(replaced, { ...replaced, op: { ...replaced.op, requestJson: draft + '}' } });
   assert.deepEqual([JSON.parse(repaired.op.requestJson), repaired.op.observationsDropped], [dropped, undefined]);
