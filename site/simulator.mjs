@@ -1,0 +1,85 @@
+import { buildGrants, evaluateGrant, permission } from './grants.mjs';
+import { buildRows } from './rows.mjs';
+import { evaluateOperation } from './operations.mjs';
+import { evaluateIam, resourceArn } from './iam.mjs';
+
+function jsonResult(value, copied = new WeakMap()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (copied.has(value)) return copied.get(value);
+  const result = Array.isArray(value)
+    ? value.map(item => jsonResult(item, copied) ?? null)
+    : Object.fromEntries(Object.entries(value)
+      .filter(([, item]) => item !== undefined)
+      .map(([key, item]) => [key, jsonResult(item, copied)]));
+  copied.set(value, result);
+  return result;
+}
+
+export function simulate(snapshot, query) {
+  const principals = snapshot.principals;
+  const principal = principals.find(item => item.id === query.principalId);
+  if (!principal) throw new Error('请选择快照中存在的主体');
+  const grants = new Map();
+  const rows = new Map();
+
+  function entries(principalId) {
+    if (!grants.has(principalId)) {
+      const identity = principals.find(item => item.id === principalId);
+      grants.set(principalId, identity ? buildGrants(snapshot, identity, query) : new Map());
+    }
+    return grants.get(principalId);
+  }
+
+  function entry(id, principalId = principal.id) {
+    return entries(principalId).get(id);
+  }
+
+  const api = {
+    entries: entries(principal.id),
+    entry,
+    arn: resource => resourceArn(resource, snapshot.resources),
+    permission(id, action, { principalId, grantable = false } = {}) {
+      const item = entry(id, principalId);
+      if (item) return permission(item, action, grantable);
+      return { status: 'unknown', evidence: [{
+        id: 'R1:resource-unresolved', rule: 'R1', message: '无法定位当前主体或资源', records: [id].filter(Boolean),
+      }] };
+    },
+    rows(id, principalId = principal.id, internalOptions) {
+      const item = entry(id, principalId);
+      if (!item) return { columns: {}, samples: [], evidence: [] };
+      const identity = principals.find(candidate => candidate.id === principalId);
+      if (internalOptions) return buildRows(snapshot, identity, item, query, internalOptions);
+      if (!rows.has(item)) rows.set(item, buildRows(snapshot, identity, item, query));
+      return rows.get(item);
+    },
+    iam(request) {
+      return evaluateIam(snapshot, {
+        principalId: principal.id,
+        ...request,
+        resource: api.arn(request.resource),
+        resourceAccount: request.resourceAccount ?? request.resource?.account,
+        context: { ...query.context?.iam, ...request.context },
+      });
+    },
+    grant: operation => evaluateGrant(snapshot, principal, operation, api.entries, query),
+  };
+  const operation = query.operation?.type
+    ? evaluateOperation(snapshot, principal, query.operation, api, query)
+    : null;
+  const resources = Array.from(api.entries.values())
+    .filter(item => !query.region || item.resource.region === query.region)
+    .map(item => ({
+      resource: item.resource,
+      permissions: item.permissions,
+      missing: item.missing,
+      metadata: item.metadata,
+      hybrid: item.hybrid,
+      lfTags: item.lfTags,
+      columnLfTags: item.columnLfTags,
+      rows: item.resource.columns ? api.rows(item.resource.id) : undefined,
+      evidence: item.evidence,
+    }));
+  // Keep shared evidence objects in memory and expand them only when exporting JSON.
+  return jsonResult({ ruleVersion: '1.0.0', schemaVersion: snapshot.schemaVersion, query, resources, operation });
+}

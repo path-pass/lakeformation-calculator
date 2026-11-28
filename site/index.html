@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Lake Formation 权限模拟器</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#results">跳到模拟结果</a>
+  <header class="masthead">
+    <div>
+      <h1>Lake Formation<span> 权限模拟器</span></h1>
+      <p>从 Catalog、LF-Tag 和授权快照追溯有效权限。</p>
+    </div>
+    <div class="toolbar" aria-label="快照操作">
+      <button type="button" id="import-file">导入 JSON</button>
+      <button type="button" id="edit-json">编辑完整 JSON</button>
+      <button type="button" id="export-snapshot">导出快照</button>
+      <input type="file" id="snapshot-file" accept=".json,application/json" hidden>
+    </div>
+  </header>
+  <main>
+    <form class="request" id="request">
+      <label for="principal">查询主体<select id="principal" required></select></label>
+      <label for="region">区域<select id="region"></select></label>
+      <label for="operation">操作<select id="operation"></select></label>
+      <label for="target" id="target-field" hidden>目标资源<select id="target"></select></label>
+      <button class="primary" type="submit">运行模拟</button>
+      <details class="request-details" id="request-details" hidden>
+        <summary>执行角色与请求上下文</summary>
+        <div class="request-extra">
+          <label for="execution-principal">执行角色<select id="execution-principal"></select></label>
+          <label for="query-columns">引用列<input id="query-columns" placeholder="例如 id, total"></label>
+          <label for="request-path">S3 URI<input id="request-path" placeholder="s3://bucket/path"></label>
+        </div>
+        <label for="request-json">额外操作参数与上下文（JSON）</label>
+        <textarea id="request-json" rows="5" spellcheck="false">{
+  "operation": {},
+  "context": {}
+}</textarea>
+      </details>
+    </form>
+    <p id="status" class="notice" role="status" aria-live="polite"></p>
+    <div class="workspace">
+      <aside class="input-panel" aria-labelledby="snapshot-heading">
+        <div class="panel-heading">
+          <h2 id="snapshot-heading">输入快照</h2>
+          <span id="snapshot-label">合成示例</span>
+        </div>
+        <div id="editors"></div>
+      </aside>
+      <section class="result-panel" id="results" aria-labelledby="results-heading" tabindex="-1">
+        <div class="panel-heading">
+          <h2 id="results-heading">模拟结果</h2>
+          <div class="toolbar">
+            <button type="button" id="copy-reasons" disabled>复制原因</button>
+            <button type="button" id="export-results" disabled>导出结果</button>
+          </div>
+        </div>
+        <div class="filters">
+          <label for="resource-filter">资源<input id="resource-filter" type="search" placeholder="搜索库、表或 ID"></label>
+          <label for="permission-filter">权限<select id="permission-filter"></select></label>
+          <label for="status-filter">结论<select id="status-filter">
+            <option value="">全部结论</option>
+            <option value="allow">允许</option>
+            <option value="deny">拒绝</option>
+            <option value="unknown">不确定</option>
+            <option value="notApplicable">不适用</option>
+          </select></label>
+          <output id="resource-count" aria-live="polite"></output>
+        </div>
+        <div id="operation-result"></div>
+        <div id="resource-results"></div>
+      </section>
+    </div>
+  </main>
+  <dialog id="json-dialog" aria-labelledby="json-heading">
+    <form id="json-form">
+      <div class="panel-heading"><h2 id="json-heading">编辑完整快照</h2><button type="button" id="close-json">关闭</button></div>
+      <label for="snapshot-json">快照 JSON</label>
+      <textarea id="snapshot-json" rows="20" spellcheck="false"></textarea>
+      <p id="json-error" class="error" role="alert"></p>
+      <button class="primary" type="submit">应用快照</button>
+    </form>
+  </dialog>
+  <noscript>请启用 JavaScript 以在当前浏览器中运行模拟。</noscript>
+</body>
+</html>
