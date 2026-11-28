@@ -40,6 +40,17 @@ export function catalogIdFor(resource, resources, { includeLinks = false } = {})
   return declaredCatalog
 }
 
+export function tagPolicyScope(selector, expression, resource, resources, resourceCatalogId) {
+  const expressionCatalog = catalogIdFor(expression, resources) ?? expression?.catalogId;
+  const catalog = selector.catalogId ?? expressionCatalog;
+  const anchor = resources.get(catalog);
+  if ((catalog && catalog !== resourceCatalogId) || (expressionCatalog && expressionCatalog !== resourceCatalogId)) return;
+  for (const scope of [anchor, expression]) {
+    if ((scope?.account && scope.account !== resource.account) || (scope?.region && scope.region !== resource.region)) return;
+  }
+  return { account: anchor?.account ?? expression?.account, region: anchor?.region ?? expression?.region };
+}
+
 export function deletedGlueObject(snapshot, resource, resources) {
   if (!resource) return undefined
   const visited = new Set()

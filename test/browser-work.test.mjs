@@ -58,12 +58,42 @@ test('a stalled worker is terminated and recreated, then the next request succee
 
 test('an unavailable worker after a timeout gives an explicit diagnostic', async () => {
   let created = 0;
+  let online = false;
   const work = createWork({ timeout: 20, createWorker() {
     if (++created === 1) return { postMessage() {}, terminate() {} };
-    throw new Error('offline');
+    if (!online) throw new Error('offline');
+    const worker = { postMessage() { queueMicrotask(() => worker.onmessage({ data: { value: 'recovered' } })); } };
+    return worker;
   } });
   await assert.rejects(work('parse', { text: '{}' }), { code: 'ui.error.snapshotComplex' });
   await assert.rejects(work('parse', { text: '{}' }), { code: 'ui.error.workerUnavailable' });
+  online = true;
+  assert.equal(await work('parse', { text: '{}' }), 'recovered');
+  assert.equal(created, 4);
+});
+
+test('u106#29 P3-1: a failed Worker module load can retry in the same browser client', async () => {
+  let online = true;
+  let created = 0;
+  const work = createWork({ timeout: 20, createWorker() {
+    created++;
+    const worker = {
+      postMessage(message) {
+        if (online && !message.stall) queueMicrotask(() => worker.onmessage({ data: { value: message.value } }));
+      },
+      terminate() {},
+    };
+    if (!online) queueMicrotask(() => worker.onerror({}));
+    return worker;
+  } });
+  assert.equal(await work('simulate', { value: 'online' }), 'online');
+  online = false;
+  await assert.rejects(work('simulate', { stall: true }), { code: 'ui.error.snapshotComplex' });
+  await assert.rejects(work('simulate', {}), { code: 'ui.error.workerUnavailable' });
+  online = true;
+  assert.equal(await work('simulate', { value: 'restored' }), 'restored');
+  assert.equal(await work('simulate', { value: 'reused' }), 'reused');
+  assert.equal(created, 4);
 });
 
 test('superseding an active request keeps the worker and discards the old reply', async () => {

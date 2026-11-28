@@ -109,7 +109,7 @@ export default {
   'ui.error.unexpected': ['操作未完成，请检查输入后重试。', 'The operation could not be completed. Check the input and try again.', '操作を完了できませんでした。入力を確認して再試行してください。'],
   'ui.error.groupSize': ['分组大小超过 2 MiB。', 'The group exceeds 2 MiB.', 'グループのサイズが 2 MiB を超えています。'],
   'ui.error.snapshotComplex': ['快照过于复杂。', 'The snapshot is too complex.', 'スナップショットが複雑すぎます。'],
-  'ui.error.workerUnavailable': ['无法加载计算线程。请连接网络后刷新页面。', 'The calculation worker could not load. Reconnect and reload the page.', '計算用ワーカーを読み込めませんでした。ネットワークに再接続してページを再読み込みしてください。'],
+  'ui.error.workerUnavailable': ['无法加载计算线程。请恢复网络连接后重试。', 'The calculation worker could not load. Reconnect and try again.', '計算用ワーカーを読み込めませんでした。ネットワークに再接続してから、もう一度お試しください。'],
   'ui.detailTruncated': ['详情显示已截断，导出结果可查看完整内容。', 'Details are truncated. Export the results to see all entries.', '詳細表示を省略しました。すべての項目は結果をエクスポートして確認できます。'],
   'ui.error.groupKeys': ['该分组允许编辑 {keys}。', 'This group accepts only {keys}.', 'このグループでは {keys} のみ編集できます。'],
   'ui.error.requestSize': ['请求 JSON 超过 65,536 字符。', 'The request JSON exceeds 65,536 characters.', 'リクエストの JSON が 65,536 文字を超えています。'],

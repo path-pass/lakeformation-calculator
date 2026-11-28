@@ -6,19 +6,14 @@ export function createBrowserWork({
 } = {}) {
   let worker;
   let active;
-  let unavailable;
   let queue = Promise.resolve();
 
-  function workerUnavailable() {
-    unavailable = new DiagnosticError(msg('ui.error.workerUnavailable'));
-    active?.reject(unavailable);
-  }
+  const workerUnavailable = () => new DiagnosticError(msg('ui.error.workerUnavailable'));
 
   function startWorker() {
     try {
       const current = createWorker();
       worker = current;
-      unavailable = undefined;
       current.onmessage = ({ data }) => {
         if (current !== worker || !active) return;
         if (data.issues) active.reject(new DiagnosticError(data.issues));
@@ -27,18 +22,22 @@ export function createBrowserWork({
       };
       current.onerror = event => {
         event.preventDefault?.();
-        if (current === worker) workerUnavailable();
+        if (current !== worker) return;
+        worker = undefined;
+        current.terminate();
+        active?.reject(workerUnavailable());
       };
       current.onmessageerror = () => {
         if (current === worker) active?.reject(new Error('Worker response could not be read'));
       };
     } catch {
-      workerUnavailable();
+      worker = undefined;
     }
   }
 
   function execute(message) {
-    if (unavailable) return Promise.reject(unavailable);
+    if (!worker) startWorker();
+    if (!worker) return Promise.reject(workerUnavailable());
     return new Promise((resolve, reject) => {
       function finish(settle, value) {
         clearTimeout(timer);

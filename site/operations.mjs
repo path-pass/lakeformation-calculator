@@ -1056,8 +1056,19 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       (updating ? policy?.predicate : undefined)
     const referenceIds = Array.isArray(references) ? references.map(reference =>
       typeof reference === 'string' ? reference : reference?.tableId ?? reference?.id) : []
+    const resolveReferenceTable = parts => {
+      const [account, databaseName, tableName] = parts.length === 2 ? [principal.account, ...parts] : parts
+      if (account !== principal.account || !databaseName || !tableName) return undefined
+      const matches = resources.filter(table => {
+        const database = parent(table)
+        if (!catalog || catalogOf(table)?.id !== catalog.id || !['database', 'databaseLink'].includes(database?.type) ||
+          table.account !== principal.account || !tableTypes.has(table.type) || deleted(table)) return false
+        return databaseName.toLowerCase() === database.name.toLowerCase() && tableName.toLowerCase() === table.name.toLowerCase()
+      })
+      return matches.length === 1 ? matches[0] : undefined
+    }
     const syntax = predicate !== undefined && validatePredicate(predicate, {
-      id: policy?.id,
+      id: policy?.id, resolveReferenceTable,
       columns: updating ? policy?.attachmentColumns :
         operation.attachmentColumns ?? operation.proposedResource?.attachmentColumns ?? policy?.attachmentColumns
     }, { mode: 'RLS' })
@@ -1066,17 +1077,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (syntax && syntax.status !== 'allow') add('policyPredicate', syntax)
     if (references !== undefined && !Array.isArray(references) || !predicate && !referenceIds.length) return tablesUnconfirmed()
     if (syntax?.hasSubquery && syntax.status === 'allow') {
-      const resolved = syntax.referenceTables.map(parts => {
-        const [account, databaseName, tableName] = parts.length === 2 ? [principal.account, ...parts] : parts
-        if (account !== principal.account || !databaseName || !tableName) return undefined
-        const matches = resources.filter(table => {
-          const database = parent(table)
-          if (!catalog || catalogOf(table)?.id !== catalog.id || !['database', 'databaseLink'].includes(database?.type) ||
-            table.account !== principal.account || !tableTypes.has(table.type) || deleted(table)) return false
-          return databaseName.toLowerCase() === database.name.toLowerCase() && tableName.toLowerCase() === table.name.toLowerCase()
-        })
-        return matches.length === 1 ? matches[0].id : undefined
-      })
+      const resolved = syntax.referenceTables.map(parts => resolveReferenceTable(parts)?.id)
       const expected = new Set(resolved)
       const supplied = new Set(referenceIds)
       if (!syntax.referencesResolved || !resolved.length ||

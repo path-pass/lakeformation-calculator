@@ -2,7 +2,7 @@ import { msg } from './diagnostics.mjs'
 import { validatePredicate } from './rows.mjs'
 import { normalizeTags, tagChecks, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs'
 import { lookupRequestAttribute, matchRequestAttribute } from './request-attributes.mjs'
-import { catalogIdFor, coversS3Path, deletedGlueObject, evaluateShare, locationPrefix, registrationFor, registrationLocations, shareResourceIds } from './resource-facts.mjs'
+import { catalogIdFor, coversS3Path, deletedGlueObject, evaluateShare, locationPrefix, registrationFor, registrationLocations, shareResourceIds, tagPolicyScope } from './resource-facts.mjs'
 import { evidenceId, recordIds } from './evidence.mjs'
 
 const docs = 'https://docs.aws.amazon.com/lake-formation/latest/dg/'
@@ -208,12 +208,10 @@ function scopeMatch(ctx, selector, resource, grant) {
   if (selector.type === 'anyTable') return resource.type === 'table' && catalogId(ctx, resource) === selector.catalogId ? matched : null
   if (selector.type !== 'tagPolicy' || resource.type !== (selector.resourceType ?? 'table')) return null
   const definition = ctx.expressions.get(selector.expressionId)
-  const catalog = selector.catalogId ?? (definition && catalogIdFor(definition, ctx.resources)) ?? definition?.catalogId
-  const anchor = ctx.resources.get(catalog)
-  if (catalog && catalog !== catalogId(ctx, resource)) return null
-  if (anchor && (anchor.account !== resource.account || anchor.region !== resource.region)) return null
-  const account = grant?.account ?? grant?.producerAccount ?? ctx.shares.get(grant?.shareId)?.producerAccount ?? anchor?.account ?? ctx.principals.get(grant?.grantorId)?.account ?? ctx.principals.get(grant?.principalId)?.account
-  const region = grant?.region ?? anchor?.region ?? definition?.region
+  const scope = tagPolicyScope(selector, definition, resource, ctx.resources, catalogId(ctx, resource))
+  if (!scope) return null
+  const account = grant?.account ?? grant?.producerAccount ?? ctx.shares.get(grant?.shareId)?.producerAccount ?? scope.account ?? ctx.principals.get(grant?.grantorId)?.account ?? ctx.principals.get(grant?.principalId)?.account
+  const region = grant?.region ?? scope.region
   if (account && account !== resource.account || region && region !== resource.region) return null
   const expression = expressionFor(ctx, selector)
   const { tags, columnTags, tagRecords } = tagsFor(ctx, resource)

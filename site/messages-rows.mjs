@@ -90,6 +90,8 @@ export default {
   'row.referenceNeedsQualifiedName': ['RLS 子查询引用表必须使用限定名', 'RLS subqueries require qualified reference table names', 'RLS のサブクエリでは参照テーブルに修飾名が必要です'],
   'row.referenceScopeUnresolved': ['无法解析 RLS 子查询引用表的完整范围', 'The complete set of reference tables in the RLS subquery could not be resolved', 'RLS のサブクエリが参照するテーブルをすべて特定できません'],
   'row.subqueryLimit': ['RLS 表达式最多允许四个子查询。', 'An RLS expression supports up to four subqueries.', 'RLS 式で使用できるサブクエリは最大 4 個です。'],
+  'row.stringInQualifier': ['字符串 IN 子查询中的表名或别名与比较列的限定名重复。', 'A table name or alias in the string IN subquery repeats a qualifier of the compared column.', '文字列の IN サブクエリのテーブル名または別名が比較列の修飾名と重複しています。'],
+  'row.stringInProjection': ['字符串 IN 子查询必须选择一个非聚合列。', 'A string IN subquery must select one non-aggregate column.', '文字列の IN サブクエリでは集約されていない列を 1 つ選択してください。'],
   'row.subquerySyntaxUnverified': ['无法验证此 RLS 子查询的语法。', 'The syntax of this RLS subquery could not be verified.', 'この RLS サブクエリの構文を検証できません。'],
   'row.unsupportedRlsClause': ['RLS 子查询不支持 {token} 子句。', 'RLS subqueries do not support the {token} clause.', 'RLS サブクエリでは {token} 句を使用できません。'],
   'row.unsupportedRlsJoin': ['RLS 子查询不支持逗号分隔的 FROM 、CROSS JOIN 或 FULL JOIN。', 'RLS subqueries do not support comma-separated FROM clauses, CROSS JOIN or FULL JOIN.', 'RLS サブクエリではカンマ区切りの FROM 句、CROSS JOIN、FULL JOIN はサポートされていません。'],

@@ -1,6 +1,6 @@
 import { MAX_MATCH_LENGTH, trimSpaces, wildcardMatch } from './matching.mjs';
 import { lookupRequestAttribute, matchRequestAttribute } from './request-attributes.mjs';
-import { catalogIdFor, deletedGlueObject, evaluateShare } from './resource-facts.mjs';
+import { catalogIdFor, deletedGlueObject, evaluateShare, tagPolicyScope } from './resource-facts.mjs';
 import { normalizeTags, tagChecks, isLfTags, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs';
 import { evidenceId, recordIds } from './evidence.mjs';
 import { msg } from './diagnostics.mjs';
@@ -155,31 +155,27 @@ function parsePredicate(text, resource, mode) {
     nesting--;
     return value;
   }
-  function skipGroup() {
-    let depth = 1;
-    while (depth && index < tokens.length) {
-      const token = pop();
-      if (token === '(') depth++;
-      if (token === ')') depth--;
-    }
-    if (depth) throw new PredicateIssue(msg('row.expectedToken', { token: ')' }));
-  }
-  let queryDepth = 0;
-  function subquery() {
+  const queryScopes = [];
+  function subquery(left) {
     if (mode !== 'RLS') throw new PredicateIssue(msg('row.dcfSubquery'));
     expect('SELECT');
     if (referenceIssue) throw referenceIssue;
-    queryDepth++;
+    const sources = [];
+    const projections = [];
+    const conditions = [];
+    queryScopes.push(sources);
     function sourceTable() {
-      identifier(pop());
-      while (accept('.')) identifier(pop());
+      const parts = [identifier(pop()).name];
+      while (accept('.')) parts.push(identifier(pop()).name);
+      const names = [parts, parts.slice(-2), parts.slice(-1)];
       if (accept('AS') || peek() && ![')', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'WHERE', 'ON'].includes(peek())) {
-        identifier(pop());
+        names.push([identifier(pop()).name]);
       }
+      sources.push({ names, table: resource.resolveReferenceTable?.(parts) });
     }
     try {
       do {
-        if (!accept('*')) value();
+        projections.push(accept('*') ? { kind: 'star' } : value());
       } while (accept(','));
       expect('FROM');
       sourceTable();
@@ -189,17 +185,17 @@ function parsePredicate(text, resource, mode) {
         expect('JOIN');
         sourceTable();
         expect('ON');
-        or();
+        conditions.push(or());
       }
-      if (accept('WHERE')) or();
+      if (accept('WHERE')) conditions.push(or());
       expect(')');
     } catch (error) {
-      if (!(error instanceof PredicateIssue) || ['row.rlsFunctionUnsupported', 'row.invalidAttribute'].includes(error.diagnostic.code)) throw error;
+      if (!(error instanceof PredicateIssue) || ['row.rlsFunctionUnsupported', 'row.invalidAttribute', 'row.functionArgumentMismatch'].includes(error.diagnostic.code)) throw error;
       throw new PredicateIssue(msg('row.subquerySyntaxUnverified'), 'unmodeled');
     } finally {
-      queryDepth--;
+      queryScopes.pop();
     }
-    return { kind: 'unsupported', detail: msg('row.subqueryObservationRequired') };
+    return { kind: 'subquery', left, projections, conditions, sources };
   }
   function identifier(token) {
     if (token?.startsWith('"')) return { name: token.slice(1, -1).replaceAll('""', '"'), quoted: true };
@@ -242,21 +238,41 @@ function parsePredicate(text, resource, mode) {
       const fn = token.toUpperCase();
       if (mode !== 'RLS') throw new PredicateIssue(msg('row.dcfFunction'));
       if (!RLS_FUNCTIONS.has(fn)) throw new PredicateIssue(msg('row.rlsFunctionUnsupported', { name: token }));
-      if (!['UPPER', 'LOWER', 'LENGTH', 'TRIM'].includes(fn) || (fn === 'TRIM' && ['BOTH', 'LEADING', 'TRAILING'].includes(peek()))) {
-        if (queryDepth) {
-          if (fn === 'EXTRACT' && ['YEAR', 'MONTH', 'DAY'].includes(peek())) {
-            pop();
-            expect('FROM');
-          } else if (!['MIN', 'MAX'].includes(fn)) {
-            throw new PredicateIssue(msg('row.subquerySyntaxUnverified'), 'unmodeled');
+      if (fn === 'SUBSTRING') {
+        const arg = nested(value);
+        const comma = accept(',');
+        if (!comma) expect('FROM');
+        function position(minimum) {
+          const token = pop();
+          if (!/^\d+$/.test(token) || Number(token) < minimum) {
+            throw new PredicateIssue(msg('row.functionArgumentMismatch', { name: fn }));
           }
-          nested(value);
-          expect(')');
-        } else {
-          // shortcut: defer complex builtin functions until their result types and coercions are modeled.
-          skipGroup();
+          return Number(token);
         }
-        return { kind: 'unsupported', detail: msg('row.functionObservationRequired', { name: fn }) };
+        const start = position(1);
+        const length = accept(comma ? ',' : 'FOR') ? position(0) : undefined;
+        expect(')');
+        return { kind: 'function', fn, arg, start, length };
+      }
+      if (fn === 'EXTRACT') {
+        if (!['YEAR', 'MONTH', 'DAY'].includes(peek())) throw new PredicateIssue(msg('row.functionArgumentMismatch', { name: fn }));
+        pop();
+        expect('FROM');
+      }
+      if (fn === 'TRIM') {
+        const direction = ['BOTH', 'LEADING', 'TRAILING'].includes(peek()) && pop().toUpperCase();
+        const first = peek() === 'FROM' ? undefined : nested(value);
+        if (accept('FROM')) {
+          const arg = nested(value);
+          expect(')');
+          return { kind: 'function', fn, arg, direction: direction || 'BOTH', characters: first };
+        }
+        if (!first || direction) throw new PredicateIssue(msg('row.functionArgumentMismatch', { name: fn }));
+        expect(')');
+        return { kind: 'function', fn, arg: first };
+      }
+      if (fn === 'CAST') {
+        throw new PredicateIssue(msg('row.functionObservationRequired', { name: fn }), 'unmodeled');
       }
       const arg = nested(or);
       expect(')');
@@ -265,7 +281,31 @@ function parsePredicate(text, resource, mode) {
     const path = [identifier(token)];
     while (accept('.')) path.push(identifier(pop()));
     if (path.length > 5) throw new PredicateIssue(msg('row.fieldPathLimit'));
-    if (queryDepth) return { kind: 'referenceColumn' };
+    if (queryScopes.length) {
+      const names = path.map(part => part.name);
+      const scopes = [...queryScopes].reverse();
+      return { kind: 'referenceColumn', names, resolveType() {
+        if (!resource.resolveReferenceTable) return undefined;
+        let table = resource;
+        let field = names;
+        for (const scope of scopes) {
+          const matches = scope.flatMap(source => {
+            const prefix = source.names.find(parts => parts.length < names.length &&
+              parts.every((part, i) => part.toLowerCase() === names[i].toLowerCase()));
+            return prefix ? [{ table: source.table, field: names.slice(prefix.length) }] : [];
+          });
+          if (matches.length) {
+            table = matches.length === 1 ? matches[0].table : undefined;
+            field = matches[0].field;
+            break;
+          }
+        }
+        const columns = table && resolveColumns(table, field);
+        const type = columns?.length === 1 && describeType(columns[0].type, mode);
+        if (!type) throw new PredicateIssue(msg('row.referenceScopeUnresolved'), 'unmodeled');
+        return type;
+      } };
+    }
     const matches = resolveColumns(resource, path.map(part => part.name), path.map(part => mode === 'DCF' && part.quoted));
     if (!Array.isArray(resource.columns)) throw new PredicateIssue(msg('row.schemaMissing'), 'missingEvidence');
     if (matches.length !== 1) throw new PredicateIssue(msg(matches.length ? 'row.ambiguousColumn' : 'row.unknownColumn',
@@ -320,7 +360,7 @@ function parsePredicate(text, resource, mode) {
       if (!accept('(')) {
         if (mode !== 'RLS') throw new PredicateIssue(msg('row.dcfInLiteralList'));
         node = { kind: 'contains', left, right: value() };
-      } else if (peek() === 'SELECT') node = subquery();
+      } else if (peek() === 'SELECT') node = subquery(left);
       else {
         const list = [value()];
         while (accept(',')) list.push(value());
@@ -531,7 +571,7 @@ function evaluateComparison(op, a, b) {
 }
 
 const simpleType = kind => ({ kind });
-const functionType = { UPPER: 'string', LOWER: 'string', LENGTH: 'string', TRIM: 'string' };
+const functionType = { UPPER: 'string', LOWER: 'string', LENGTH: 'string', TRIM: 'string', SUBSTRING: 'string' };
 
 function compileTree(node, mode, expected) {
   const compile = (child, type) => compileTree(child, mode, type);
@@ -614,8 +654,34 @@ function compileTree(node, mode, expected) {
           return scalar(attribute.status === 'absent' ? null : attribute.value, simpleType('string'));
         }),
       };
-    case 'unsupported':
-      return { run: state => read(state, undefined, () => { throw new PredicateIssue(node.detail, 'unmodeled'); }) };
+    case 'referenceColumn':
+      return { type: node.resolveType() };
+    case 'subquery': {
+      const left = node.left && compile(node.left);
+      if (left && !['column', 'referenceColumn'].includes(node.left.kind)) throw new PredicateIssue(msg('row.inNeedsColumn'));
+      if (left?.type?.kind === 'string' && !left.type.fixed &&
+          (node.projections.length !== 1 || !['column', 'referenceColumn'].includes(node.projections[0].kind))) {
+        throw new PredicateIssue(msg('row.stringInProjection'));
+      }
+      if (left?.type?.kind === 'string' && !left.type.fixed && node.left.names) {
+        const qualifiers = node.left.names.slice(0, -1).map(name => name.toLowerCase());
+        if (node.sources.some(source => source.names.some(parts => qualifiers.includes(parts.at(-1).toLowerCase())))) {
+          throw new PredicateIssue(msg('row.stringInQualifier'));
+        }
+      }
+      for (const item of node.projections) {
+        if (item.kind === 'star') {
+          if (left) throw new PredicateIssue(msg('row.subquerySyntaxUnverified'), 'unmodeled');
+          continue;
+        }
+        const projection = compile(item, left?.type);
+        if (left && node.projections.length === 1) checkComparison(left, projection, '=');
+      }
+      for (const condition of node.conditions) boolean(condition);
+      return { type: simpleType('boolean'), run: state => read(state, undefined, () => {
+        throw new PredicateIssue(msg('row.subqueryObservationRequired'), 'unmodeled');
+      }) };
+    }
     case 'not': {
       const arg = boolean(node.arg);
       return { type: simpleType('boolean'), run: state => {
@@ -639,7 +705,7 @@ function compileTree(node, mode, expected) {
       } };
     }
     case 'in': {
-      if (node.left.kind !== 'column') throw new PredicateIssue(msg('row.inNeedsColumn'));
+      if (!['column', 'referenceColumn'].includes(node.left.kind)) throw new PredicateIssue(msg('row.inNeedsColumn'));
       const left = compile(node.left);
       const list = node.list.map(item => compile(item, left.type));
       for (const member of list) {
@@ -701,17 +767,33 @@ function compileTree(node, mode, expected) {
     }
     case 'function': {
       const arg = compile(node.arg);
+      if (['MIN', 'MAX', 'EXTRACT'].includes(node.fn)) {
+        if (node.fn === 'EXTRACT' && arg.type && arg.type.kind !== 'date') throw new PredicateIssue(msg('row.functionArgumentMismatch', { name: node.fn }));
+        return { type: node.fn === 'EXTRACT' ? describeType('int', mode) : arg.type, run: state => read(state, undefined, () => {
+          throw new PredicateIssue(msg('row.functionObservationRequired', { name: node.fn }), 'unmodeled');
+        }) };
+      }
       if (arg.type && arg.type.kind !== 'null' && (functionType[node.fn] ? arg.type.kind !== 'string' : !numeric(arg.type))) {
         throw new PredicateIssue(msg('row.functionArgumentMismatch', { name: node.fn }));
       }
-      const returnsString = ['UPPER', 'LOWER', 'TRIM'].includes(node.fn);
+      const characters = node.characters && compile(node.characters);
+      if (characters?.type && characters.type.kind !== 'string') throw new PredicateIssue(msg('row.functionArgumentMismatch', { name: node.fn }));
+      const returnsString = ['UPPER', 'LOWER', 'TRIM', 'SUBSTRING'].includes(node.fn);
       const type = returnsString ? simpleType('string') : node.fn === 'LENGTH' ? describeType('int', mode) : arg.type;
       return {
         type,
         run: state => {
           const value = arg.run(state);
           if (value === undefined || value === null) return value;
+          if (node.direction) {
+            // The engine defines how an explicit trim character set is applied.
+            return read(state, undefined, () => { throw new PredicateIssue(msg('row.functionObservationRequired', { name: node.fn }), 'unmodeled'); });
+          }
           const textFunctions = { UPPER: s => s.toUpperCase(), LOWER: s => s.toLowerCase(), TRIM: s => trimSpaces(s, true) };
+          if (node.fn === 'SUBSTRING') {
+            const start = node.start - 1;
+            return scalar([...value.value].slice(start, node.length === undefined ? undefined : start + node.length).join(''), type);
+          }
           if (returnsString) return scalar(textFunctions[node.fn](value.value), type);
           if (node.fn === 'LENGTH') return scalar([...value.value].length, type);
           const zero = value.kind === 'exact' ? 0n : 0;
@@ -864,8 +946,8 @@ function attachmentScope(attachment, principal, entry, snapshot, context, expres
     checks.push(selector.databaseId ? selector.databaseId === resource.parentId ? 'allow' : 'deny' : 'unknown');
   } else if (selector?.type === 'tagPolicy') {
     const saved = expressions.get(selector.expressionId);
-    const catalogId = selector.catalogId ?? catalogIdFor(saved, resources) ?? saved?.catalogId;
-    if (catalogId && catalogId !== resource.catalogId || selector.resourceType && selector.resourceType !== 'table') return 'deny';
+    if (!tagPolicyScope(selector, saved, resource, resources, resource.catalogId)
+        || (selector.resourceType && selector.resourceType !== 'table')) return 'deny';
     const expression = selector.expression ?? savedExpression(saved);
     const tags = entry.tags ?? resource.tags;
     if (!isTagExpression(expression) || !isLfTags(tags)) checks.push('unknown');
