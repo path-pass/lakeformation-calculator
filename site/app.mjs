@@ -1,6 +1,6 @@
 import { demoQuery, demoSnapshot } from './demo.mjs';
 import { maxSnapshotBytes } from './snapshot.mjs';
-import { requestWork } from './browser-work.mjs';
+import { createBrowserWork } from './browser-work.mjs';
 import { recordIds } from './evidence.mjs';
 import { DiagnosticError, isDiagnostic, msg, parseJson } from './diagnostics.mjs';
 import { chooseLanguage, formatMessage, languages, messages } from './i18n.mjs';
@@ -24,9 +24,11 @@ const groups = [
 ];
 const languageKey = 'lf-sim-language';
 const textMessages = new WeakMap();
+const requestWork = createBrowserWork();
 let locale = chooseLanguage(navigator.languages?.length ? navigator.languages : [navigator.language], storedLanguage());
 let snapshot = structuredClone(demoSnapshot);
 let result;
+let resultDownload;
 let activeWork;
 
 function storedLanguage() {
@@ -359,12 +361,14 @@ function run() {
   });
 }
 
-function showResult(nextResult) {
-  result = nextResult;
+function showResult(next) {
+  result = next?.result;
+  resultDownload = next?.download;
   const principal = snapshot.principals.find(item => item.id === result?.query.principalId);
   notice(principal ? el('span', msg('ui.simulated'), ' ', resourceName(principal)) : msg('ui.noPrincipal'));
   const permissions = new Set(result?.resources.flatMap(item => Object.keys(item.permissions)) ?? []);
   options($('permission-filter'), [['', msg('ui.allPermissions')], ...[...permissions].sort().map(name => [name, name])]);
+  drawOperation();
   drawResults();
 }
 
@@ -497,8 +501,12 @@ function* entries(object) {
 function tagScope(item, budget) {
   function* allAssignments() {
     for (const [key, assignment] of entries(item.lfTags)) yield [msg('ui.resource'), key, assignment];
-    for (const [column, tags] of entries(item.columnLfTags)) {
-      for (const [key, assignment] of entries(tags)) yield [column, key, assignment];
+    for (const { name } of item.resource.columns ?? []) {
+      const overrides = item.columnLfTags?.[name] ?? {};
+      for (const [key, assignment] of entries(item.lfTags)) {
+        if (!Object.hasOwn(overrides, key)) yield [name, key, assignment];
+      }
+      for (const [key, assignment] of entries(overrides)) yield [name, key, assignment];
     }
   }
   const assignments = budget.rows(allAssignments());
@@ -569,27 +577,41 @@ function drawOperation() {
   if (!operation) return;
   const type = result.query.operation.type;
   const title = operations.includes(type) ? operationLabel(type) : type;
+  const budget = detailBudget();
   target.append(el('h3', title, badge(operation.status)));
-  for (const step of operation.steps ?? []) {
-    target.append(decisionDetails(step.id, step));
+  for (const step of budget.rows(operation.steps ?? [])) {
+    target.append(decisionDetails(step.id, step, budget));
   }
   for (const key of ['resultRead', 'vending', 'viewRange', 'metadata']) {
-    if (operation[key]?.status) target.append(decisionDetails(key, operation[key]));
+    if (operation[key]?.status && budget.take(1)) target.append(decisionDetails(key, operation[key], budget));
   }
-  if (!operation.steps?.length) target.append(evidence(operation.evidence) ?? '');
-  const extras = Object.fromEntries(Object.entries(operation).filter(([key]) => !['steps', 'status', 'evidence'].includes(key)));
-  if (Object.keys(extras).length) target.append(details(msg('ui.operationDetails'), el('pre', JSON.stringify(extras, null, 2))));
+  if (!operation.steps?.length) target.append(evidence(operation.evidence, budget) ?? '');
+  const extras = Object.entries(operation).filter(([key]) => !['steps', 'status', 'evidence'].includes(key));
+  if (extras.length && budget.take(1)) {
+    const preview = operationPreview(Object.fromEntries(extras), budget);
+    target.append(details(msg('ui.operationDetails'), el('pre', JSON.stringify(preview, null, 2))));
+  }
+  if (budget.truncated) target.append(el('p', msg('ui.detailTruncated')));
 }
 
-function decisionDetails(id, decision) {
+function operationPreview(value, budget) {
+  if (typeof value === 'string' && value.length > 1024) {
+    budget.truncated = true;
+    return value.slice(0, 1024);
+  }
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return budget.rows(value).map(item => operationPreview(item, budget));
+  return Object.fromEntries(budget.rows(entries(value)).map(([key, item]) => [key, operationPreview(item, budget)]));
+}
+
+function decisionDetails(id, decision, budget) {
   return el('details', el('summary', stepLabel(id), ' ', badge(decision.status)),
-    decision.steps?.length ? el('div', ...decision.steps.map(step => decisionDetails(step.id, step))) : evidence(decision.evidence));
+    decision.steps?.length ? el('div', ...budget.rows(decision.steps).map(step => decisionDetails(step.id, step, budget))) : evidence(decision.evidence, budget));
 }
 
 function drawResults() {
-  $('export-results').disabled = !result;
+  $('export-results').disabled = !resultDownload;
   $('copy-reasons').disabled = !result;
-  drawOperation();
   const search = $('resource-filter').value.trim().toLowerCase();
   const action = $('permission-filter').value;
   const filter = $('status-filter').value;
@@ -634,8 +656,8 @@ function drawResults() {
   if (!count) target.append(el('p', result ? msg('ui.noMatchingResources') : msg('ui.runToSeeResults')));
 }
 
-function download(name, data) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' }));
+function download(name, blob) {
+  const url = URL.createObjectURL(blob);
   const anchor = el('a');
   anchor.href = url;
   anchor.download = name;
@@ -658,8 +680,9 @@ for (const key of ['principal', 'region', 'target', 'execution-principal', 'quer
   $(key).addEventListener('change', clearRequestEvidence);
 }
 for (const key of ['resource-filter', 'status-filter', 'permission-filter']) $(key).addEventListener('input', drawResults);
-$('export-snapshot').addEventListener('click', () => download('lake-formation-snapshot.json', snapshot));
-$('export-results').addEventListener('click', () => { if (result) download('lake-formation-result.json', result); });
+$('export-snapshot').addEventListener('click', () => download('lake-formation-snapshot.json',
+  new Blob([JSON.stringify(snapshot, null, 2) + '\n'], { type: 'application/json' })));
+$('export-results').addEventListener('click', () => { if (resultDownload) download('lake-formation-result.json', resultDownload); });
 $('copy-reasons').addEventListener('click', async () => {
   if (!result) return;
   const lines = [];

@@ -20,7 +20,7 @@ mise exec -- node scripts/smoke.mjs
 
 ## 快照格式
 
-界面的「编辑完整 JSON」载入当前完整结构。合成输入和查询见 [site/demo.mjs](site/demo.mjs)。导入要求 UTF-8 JSON、`schemaVersion: 1`、`resources`、`principals` 和 `grants`。每条记录用稳定且唯一的 `id`。同名重建的对象分配新 ID。资源 `parentId` 和 `catalogId` 关联同区同账号内的对象。悬空链接可用 `rawTarget`、`targetId` 和 `targetStatus` 分别记录原引用、解析到的 ID 和状态。直接从 AWS 导出的结果需要先转换并标明采集范围。
+界面的「编辑完整 JSON」载入当前完整结构。合成输入和查询见 [site/demo.mjs](site/demo.mjs)。导入要求 UTF-8 JSON、`schemaVersion: 1`、`resources`、`principals` 和 `grants`。记录 `id` 在整份快照的各集合中唯一。同名重建的对象分配新 ID。资源 `parentId` 和 `catalogId` 关联同区同账号内的对象。悬空链接可用 `rawTarget`、`targetId` 和 `targetStatus` 分别记录原引用、解析到的 ID 和状态。直接从 AWS 导出的结果需要先转换并标明采集范围。
 
 导入最多 2 MiB。模拟限制全部样本合计 10,000 个单元格、上游授权链最多 32 层，并限制样本与适用授权路径的组合。超过上限时会提示减少行、列或授权，当前可用快照和结果会保留。参与比较的 IAM、样本和路径字符串最多 4,096 字符，Glue 列类型最多 512 字符、16 层。
 
@@ -59,3 +59,5 @@ IAM 快照每条记录对应一个具体步骤。预设的专用 `scope` 可在�
 RLS 动态变量从 `context.attributes` 取值，例 `{"context.iam.department":"sales"}`。`null` 表示已知不存在，省略表示未采集。超出内置 RLS 求值范围的子查询或函数可使用带 `id`、`principalId`、`resourceId`、`mode`、`predicate`、`sampleIndex` 与 `status` 的 `context.predicateResults` 请求级证据。引擎、身份集成、KMS、端点、RAM 和存储状态也可由输入证据补全。
 
 导出的结果用 `ruleVersion` 记录规则版本，状态值为 `allow`、`deny`、`unknown`、`notApplicable`。权限的 `grantable.scopes` 保留各路径的状态、列和行条件、受让人范围及待检查的 IAM。证据用 `code` 和 `params` 表达原因，界面按所选语言显示。展开操作步骤可查看决定性证据和不确定原因。
+
+结果导出用 `exportVersion: 1` 标识格式。共享对象在第一次出现处保存，其他位置用 `null` 占位。顶层 `references` 用 JSON Pointer 把每个占位位置指向原对象。列默认继承 `lfTags`，`columnLfTags` 只记录该列显式覆盖的键。

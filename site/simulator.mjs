@@ -26,6 +26,7 @@ export function simulate(snapshot, query) {
   const work = simulationWork(snapshot);
   const grants = new Map();
   const rows = new Map();
+  const resourceIndex = new Map(snapshot.resources.map(item => [item.id, item]));
   const expressions = savedExpressionRecords(snapshot);
 
   function entries(principalId) {
@@ -59,8 +60,8 @@ export function simulate(snapshot, query) {
       const item = entry(id, principalId);
       if (!item) return { columns: {}, samples: [], evidence: [] };
       const identity = principals.find(candidate => candidate.id === principalId);
-      if (internalOptions) return buildRows(snapshot, identity, item, query, { ...internalOptions, expressions });
-      if (!rows.has(item)) rows.set(item, buildRows(snapshot, identity, item, query, { expressions }));
+      if (internalOptions) return buildRows(snapshot, identity, item, query, { ...internalOptions, expressions, resources: resourceIndex });
+      if (!rows.has(item)) rows.set(item, buildRows(snapshot, identity, item, query, { expressions, resources: resourceIndex }));
       return rows.get(item);
     },
     iam(request) {

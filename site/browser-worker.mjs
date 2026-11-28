@@ -1,6 +1,7 @@
 import { DiagnosticError, msg, parseJson } from './diagnostics.mjs';
 import { maxSnapshotBytes, parseSnapshot, validateSnapshot } from './snapshot.mjs';
 import { simulate } from './simulator.mjs';
+import { resultBlob } from './result-export.mjs';
 
 function applyGroup({ text, keys, snapshot, addition }) {
   if (new TextEncoder().encode(text).length > maxSnapshotBytes()) throw new DiagnosticError(msg('ui.error.groupSize'));
@@ -32,9 +33,11 @@ self.onmessage = async ({ data }) => {
       case 'group':
         value = applyGroup(data);
         break;
-      case 'simulate':
-        value = simulate(snapshot, query);
+      case 'simulate': {
+        const result = simulate(snapshot, query);
+        value = { result, download: resultBlob(result) };
         break;
+      }
       default:
         throw new Error('Unknown worker operation');
     }

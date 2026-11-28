@@ -1,5 +1,5 @@
 import { DiagnosticError, msg, parseJson } from './diagnostics.mjs';
-import { isLfTags, isLfTagValue, isSavedExpressionRecord, isTagExpression } from './lf-tag-input.mjs';
+import { foldedDuplicate, isLfTags, isLfTagValue, isSavedExpressionRecord, isTagExpression } from './lf-tag-input.mjs';
 import { MAX_MATCH_LENGTH } from './matching.mjs';
 import { isBoundedColumnType } from './rows.mjs';
 import { simulationBudgetError, simulationWork } from './work-budget.mjs';
@@ -47,7 +47,13 @@ export function validateSnapshot(snapshot) {
       for (const [key, entry] of Object.entries(value)) matchInputs(entry, `${path}.${key}`);
     }
   }
+  function checkTagKeys(value, path) {
+    if (!object(value)) return;
+    const duplicate = foldedDuplicate(value);
+    if (duplicate !== undefined) expect(false, path + '.' + duplicate, 'duplicateTagKey');
+  }
   function tagAssignments(value, path) {
+    checkTagKeys(value, path);
     if (value === undefined || isLfTags(value)) return;
     if (!object(value)) expect(false, path, 'tagAssignments');
     else for (const [key, entry] of Object.entries(value)) {
@@ -68,6 +74,7 @@ export function validateSnapshot(snapshot) {
     throw error;
   }
   expect(snapshot.schemaVersion === 1, 'schemaVersion', 'version');
+  const ids = new Set();
   const byResourceId = new Map();
   for (const name of collections) {
     const records = snapshot[name];
@@ -75,7 +82,6 @@ export function validateSnapshot(snapshot) {
     expect(Array.isArray(records), name, 'array');
     if (!Array.isArray(records)) continue;
     expect(records.length <= 2000, name, 'records');
-    const ids = new Set();
     records.forEach((record, index) => {
       const path = `${name}[${index}]`;
       expect(object(record), path, 'object');
@@ -132,6 +138,7 @@ export function validateSnapshot(snapshot) {
       }
       if (isSavedExpressionRecord(record, name)) {
         for (const field of ['expression', 'tags', 'body']) {
+          checkTagKeys(record[field], path + '.' + field);
           if (record[field] !== undefined) expect(isTagExpression(record[field]), path + '.' + field,
             'tagExpression');
         }
@@ -153,13 +160,14 @@ export function validateSnapshot(snapshot) {
             expect(string(selector.expressionId) || object(selector.expression), path + '.selector', 'expressionRef');
           }
           if (selector.expression !== undefined) {
+            checkTagKeys(selector.expression, path + '.selector.expression');
             expect(isTagExpression(selector.expression), path + '.selector.expression', 'tagExpression');
           }
         }
       }
       if (record.condition !== undefined) {
         expect(object(record.condition), path + '.condition', 'object');
-        if (record.condition?.tags !== undefined) expect(isTagExpression(record.condition.tags), path + '.condition.tags', 'tagExpression');
+        if (record.condition?.tags !== undefined) expect(isTagExpression(record.condition.tags, { caseSensitive: true }), path + '.condition.tags', 'tagExpression');
       }
       if (name === 'rlsPolicies' && record.attachmentColumns !== undefined) {
         expect(Array.isArray(record.attachmentColumns) && record.attachmentColumns.every(column =>

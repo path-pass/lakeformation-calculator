@@ -1,6 +1,6 @@
 import { msg } from './diagnostics.mjs'
 import { isOrdinaryAthenaView, validateAttachmentColumns, validatePredicate } from './rows.mjs'
-import { catalogIdFor, coversS3Path, deletedGlueObject, locationPath, locationsCovering, registrationFor, s3Path } from './resource-facts.mjs'
+import { catalogIdFor, coversS3Path, deletedGlueObject, locationPath, locationsCovering, registrationFor, registrationLocations, s3Path } from './resource-facts.mjs'
 import { isTagExpression, savedExpressionRecords } from './lf-tag-input.mjs'
 import { MAX_MATCH_LENGTH } from './matching.mjs'
 import { evidenceId, recordIds } from './evidence.mjs'
@@ -90,7 +90,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (!index.has(tag.id)) index.set(tag.id, { ...index.get(tag.catalogId), ...tag, type: 'lfTag' })
   }
   const deleted = item => deletedGlueObject(snapshot, item, index)
-  const registration = item => registrationFor(snapshot, item ?? {})
+  const locations = registrationLocations(snapshot)
+  const registration = item => registrationFor(snapshot, item ?? {}, index, locations)
   const object = id => index.get(id)
   const identity = id => id === principal.id ? principal : snapshot.principals?.find(item => item.id === id)
   const parent = item => object(item?.parentId ?? item?.catalogId)
@@ -109,7 +110,10 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   const catalogOf = item => object(catalogIdFor(item, index))
   const rootOf = item => ancestry(item).filter(ancestor => ancestor.type === 'catalog').at(-1)
   const datashare = item => ancestry(item).some(ancestor => ancestor.federation === 'redshiftDatashare')
-  const region = query.region ?? operation.region ?? operation.rawTarget?.region
+  const workgroupRegion = operation.type === 'AthenaSelect' && typeof operation.workgroupArn === 'string' ?
+    /^arn:[^:]+:athena:([^:]+):[^:]+:workgroup\/.+/.exec(operation.workgroupArn)?.[1] : undefined
+  const region = [query.region, operation.region, operation.rawTarget?.region, workgroupRegion]
+    .find(value => typeof value === 'string' && value.length)
   const id = operation.targetId
   const type = operation.type
   const target = object(id)
@@ -253,7 +257,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (coversS3Path(locationPath(parentLocation), path) && ['lf', 'hybrid'].includes(registration(parentLocation).mode)) {
       return finding('position', 'allow', msg('operation.underRegisteredParent'), source.position, [location?.id, database?.id, item?.id])
     }
-    return either(locationsCovering(snapshot, path, scope)
+    return either(locationsCovering(snapshot, path, scope, locations)
       .filter(candidate => ['lf', 'hybrid'].includes(registration(candidate).mode))
       .map(candidate => api.permission(candidate.id, 'DATA_LOCATION_ACCESS', { principalId })),
     missing('position', msg('operation.locationAccessUnconfirmed'), source.position, [location?.id]))
@@ -642,10 +646,11 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const ordinaryView = item?.type === 'view' && isOrdinaryAthenaView(item)
     const needsSameName = ordinaryView || isGlue && operation.mode === 'fgac'
     const explicitLink = operation.linkId !== undefined || target?.type === 'tableLink' || requestedDatabase?.type === 'databaseLink'
+    const crossRegion = isAthena && region && item?.region && region !== item.region
     const directExternalCatalog = isAthena && operation.externalCatalogArn && !ordinaryView
     if (actor && item && explicitLink && !link) {
       add('engineLink', unresolved('engineLink', operation.linkId))
-    } else if (actor && item && (link || foreign && (isAthena && !directExternalCatalog || isGlue && needsSameName))) {
+    } else if (actor && item && (link || crossRegion || foreign && (isAthena && !directExternalCatalog || isGlue && needsSameName))) {
       add('engineLink', engineLink(item, actor, link, {
         sameName: needsSameName, explicit: explicitLink, databaseLinks: isAthena && item.type === 'table'
       }))
@@ -686,11 +691,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (isAthena) evaluateAthenaRequest(mode, actor, item, checks, link)
   }
 
-  const workgroupRegion = typeof operation.workgroupArn === 'string' ?
-    /^arn:[^:]+:athena:([^:]+):[^:]+:workgroup\/.+/.exec(operation.workgroupArn)?.[1] : undefined
   const athenaDefaultDatabase = (actor, item, link) => {
-    const requestRegion = region ?? workgroupRegion ?? link?.region ?? (item.account === principal.account ? item.region : undefined)
-    const localEntry = link ?? (item.account === principal.account ? item : undefined)
+    const requestRegion = region ?? link?.region ?? (item.account === principal.account ? item.region : undefined)
+    const localEntry = link ?? (item.account === principal.account && (!requestRegion || requestRegion === item.region) ? item : undefined)
     const requestCatalog = catalogOf(localEntry) ?? rootCatalog({ account: principal.account, region: requestRegion })
     const specifiedCatalog = object(operation.defaultCatalogId)
     if (operation.defaultCatalogId !== undefined && !specifiedCatalog) {
@@ -999,6 +1002,11 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   const policyManagement = () => {
     const policy = snapshot.rlsPolicies?.find(candidate => candidate.id === id) ??
       (target?.type === 'rlsPolicy' ? target : undefined)
+    const indexedPolicy = policy && api.entry(policy.id, principalId)?.resource
+    if (indexedPolicy && indexedPolicy.type !== 'rlsPolicy') {
+      return add('policyPermission', finding('policyPermission', 'deny', msg('input.field.uniqueId', { path: policy.id }),
+        source.rls, [policy.id], 'R9', 'inputConflict'))
+    }
     const creating = type === 'CreateRLSPolicy'
     const updating = type === 'UpdateRLSPolicy'
     const attachments = ['AttachRLSPolicy', 'DetachRLSPolicy', 'ListRLSPolicyAttachments'].includes(type)
@@ -1048,7 +1056,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       (updating ? policy?.predicate : undefined)
     const referenceIds = Array.isArray(references) ? references.map(reference =>
       typeof reference === 'string' ? reference : reference?.tableId ?? reference?.id) : []
-    const syntax = predicate && validatePredicate(predicate, {
+    const syntax = predicate !== undefined && validatePredicate(predicate, {
       id: policy?.id,
       columns: updating ? policy?.attachmentColumns :
         operation.attachmentColumns ?? operation.proposedResource?.attachmentColumns ?? policy?.attachmentColumns

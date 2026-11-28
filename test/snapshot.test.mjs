@@ -83,7 +83,7 @@ test('u106#6 P2-3 Glue type bounds apply to Catalog and RLS attachment columns',
   const deep = 'array<'.repeat(17) + 'int' + '>'.repeat(17);
   const snapshot = structuredClone(valid);
   snapshot.resources[2].columns = [{ name: 'id', type: deep }];
-  snapshot.rlsPolicies = [{ id: 'p', attachmentColumns: [{ name: 'id', type: 'a'.repeat(513) }] }];
+  snapshot.rlsPolicies = [{ id: 'policy', attachmentColumns: [{ name: 'id', type: 'a'.repeat(513) }] }];
   assert.match(describe(validateSnapshot(snapshot)), /resources\[2\]\.columns\[0\]\.type/);
   assert.match(describe(validateSnapshot(snapshot)), /rlsPolicies\[0\]\.attachmentColumns\[0\]\.type/);
   snapshot.resources[2].columns[0].type = 'array<array<int>>';

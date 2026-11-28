@@ -1,7 +1,7 @@
 import { MAX_MATCH_LENGTH, trimSpaces, wildcardMatch } from './matching.mjs';
 import { lookupRequestAttribute, matchRequestAttribute } from './request-attributes.mjs';
 import { catalogIdFor, deletedGlueObject, evaluateShare } from './resource-facts.mjs';
-import { isLfTags, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs';
+import { normalizeTags, tagChecks, isLfTags, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs';
 import { evidenceId, recordIds } from './evidence.mjs';
 import { msg } from './diagnostics.mjs';
 
@@ -80,6 +80,7 @@ function parsePredicate(text, resource, mode) {
   if (mode === 'RLS') {
     // Track SELECT scopes so FROM inside a function such as EXTRACT is separate from FROM in a subquery.
     const scopes = [{ query: false }];
+    let queryCount = 0;
     const unresolved = () => {
       referenceIssue ??= new PredicateIssue(msg('row.referenceScopeUnresolved'), 'unmodeled');
     };
@@ -90,16 +91,24 @@ function parsePredicate(text, resource, mode) {
         const query = tokens[i + 1]?.toUpperCase() === 'SELECT';
         scopes.push({ query, from: false, source: false });
         hasSubquery ||= query;
+        if (query && ++queryCount > 4) throw new PredicateIssue(msg('row.subqueryLimit'));
       } else if (token === ')' && scopes.length > 1) {
         if (scope.query && !scope.source) unresolved();
         scopes.pop();
       } else if (tokens[i].startsWith('${') && RLS_DYNAMIC.test(tokens[i].slice(2, -1))) {
         dependencies.add(tokens[i].slice(2, -1));
+      } else if (scope.query && (['HAVING', 'LIMIT', 'OFFSET', 'WITH', 'UNPIVOT'].includes(token)
+        || ['GROUP', 'ORDER'].includes(token) && tokens[i + 1]?.toUpperCase() === 'BY'
+        || ['ALL', 'DISTINCT'].includes(token) && tokens[i - 1]?.toUpperCase() === 'SELECT'
+        || token === 'AT' && scope.from)) {
+        throw new PredicateIssue(msg('row.unsupportedRlsClause', { token }));
       } else if (scope.query && fromEnd.has(token)) {
         scope.from = false;
         if (['UNION', 'EXCEPT', 'INTERSECT'].includes(token)) unresolved();
       } else if (scope.query && scope.from &&
-          (token === ',' || token === 'JOIN' && tokens[i - 1]?.toUpperCase() === 'CROSS')) {
+          (token === ',' || token === 'NATURAL' && ['JOIN', 'INNER', 'LEFT', 'RIGHT'].includes(tokens[i + 1]?.toUpperCase())
+            || token === 'JOIN' && (['CROSS', 'FULL', 'SEMI', 'ANTI'].includes(tokens[i - 1]?.toUpperCase())
+            || tokens[i - 1]?.toUpperCase() === 'OUTER' && tokens[i - 2]?.toUpperCase() === 'FULL'))) {
         throw new PredicateIssue(msg('row.unsupportedRlsJoin'));
       } else if (scope.query && (token === 'FROM' || token === 'JOIN')) {
         if (token === 'FROM') {
@@ -155,11 +164,41 @@ function parsePredicate(text, resource, mode) {
     }
     if (depth) throw new PredicateIssue(msg('row.expectedToken', { token: ')' }));
   }
+  let queryDepth = 0;
   function subquery() {
     if (mode !== 'RLS') throw new PredicateIssue(msg('row.dcfSubquery'));
     expect('SELECT');
-    // shortcut: query dependencies only; evaluate with engine evidence until reference-table execution is modeled.
-    skipGroup();
+    if (referenceIssue) throw referenceIssue;
+    queryDepth++;
+    function sourceTable() {
+      identifier(pop());
+      while (accept('.')) identifier(pop());
+      if (accept('AS') || peek() && ![')', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'WHERE', 'ON'].includes(peek())) {
+        identifier(pop());
+      }
+    }
+    try {
+      do {
+        if (!accept('*')) value();
+      } while (accept(','));
+      expect('FROM');
+      sourceTable();
+      while (['JOIN', 'INNER', 'LEFT', 'RIGHT'].includes(peek())) {
+        if (accept('LEFT') || accept('RIGHT')) accept('OUTER');
+        else accept('INNER');
+        expect('JOIN');
+        sourceTable();
+        expect('ON');
+        or();
+      }
+      if (accept('WHERE')) or();
+      expect(')');
+    } catch (error) {
+      if (!(error instanceof PredicateIssue) || ['row.rlsFunctionUnsupported', 'row.invalidAttribute'].includes(error.diagnostic.code)) throw error;
+      throw new PredicateIssue(msg('row.subquerySyntaxUnverified'), 'unmodeled');
+    } finally {
+      queryDepth--;
+    }
     return { kind: 'unsupported', detail: msg('row.subqueryObservationRequired') };
   }
   function identifier(token) {
@@ -204,8 +243,19 @@ function parsePredicate(text, resource, mode) {
       if (mode !== 'RLS') throw new PredicateIssue(msg('row.dcfFunction'));
       if (!RLS_FUNCTIONS.has(fn)) throw new PredicateIssue(msg('row.rlsFunctionUnsupported', { name: token }));
       if (!['UPPER', 'LOWER', 'LENGTH', 'TRIM'].includes(fn) || (fn === 'TRIM' && ['BOTH', 'LEADING', 'TRAILING'].includes(peek()))) {
-        // shortcut: defer complex builtin functions until their result types and coercions are modeled.
-        skipGroup();
+        if (queryDepth) {
+          if (fn === 'EXTRACT' && ['YEAR', 'MONTH', 'DAY'].includes(peek())) {
+            pop();
+            expect('FROM');
+          } else if (!['MIN', 'MAX'].includes(fn)) {
+            throw new PredicateIssue(msg('row.subquerySyntaxUnverified'), 'unmodeled');
+          }
+          nested(value);
+          expect(')');
+        } else {
+          // shortcut: defer complex builtin functions until their result types and coercions are modeled.
+          skipGroup();
+        }
         return { kind: 'unsupported', detail: msg('row.functionObservationRequired', { name: fn }) };
       }
       const arg = nested(or);
@@ -215,6 +265,7 @@ function parsePredicate(text, resource, mode) {
     const path = [identifier(token)];
     while (accept('.')) path.push(identifier(pop()));
     if (path.length > 5) throw new PredicateIssue(msg('row.fieldPathLimit'));
+    if (queryDepth) return { kind: 'referenceColumn' };
     const matches = resolveColumns(resource, path.map(part => part.name), path.map(part => mode === 'DCF' && part.quoted));
     if (!Array.isArray(resource.columns)) throw new PredicateIssue(msg('row.schemaMissing'), 'missingEvidence');
     if (matches.length !== 1) throw new PredicateIssue(msg(matches.length ? 'row.ambiguousColumn' : 'row.unknownColumn',
@@ -679,6 +730,7 @@ function compilePredicate(text, resource, mode, recordId) {
     records, text, options.principalId, options.sampleIndex, options.column);
   let parsed;
   try {
+    if (mode === 'RLS' && typeof text === 'string' && !text.trim()) throw new PredicateIssue(msg('row.predicateMissing'));
     if (typeof text !== 'string' || !text.trim()) throw new PredicateIssue(msg('row.predicateMissing'), 'missingEvidence');
     const limit = mode === 'RLS' ? 2048 : 2047;
     if ([...text].length > limit) throw new PredicateIssue(msg('row.predicateLengthLimit', { limit }));
@@ -786,21 +838,7 @@ function predicateRange(text, resource, mode, extra, recordId) {
   };
 }
 
-function tagMatch(expression, tags, normalize = value => value, wildcard = false) {
-  if (!expression || typeof expression !== 'object' || Array.isArray(expression)) return ['unknown'];
-  const actual = new Map(Object.entries(tags ?? {}).map(([key, value]) => [normalize(key), value]));
-  return Object.entries(expression).map(([key, wanted]) => {
-    if (!Array.isArray(wanted) || !wanted.every(item => typeof item === 'string')) return 'unknown';
-    const value = actual.get(normalize(key));
-    if (value === undefined) return 'unknown';
-    if (value === null) return 'deny';
-    const values = Array.isArray(value) ? value : [value];
-    const comparable = values.filter(item => typeof item === 'string').map(normalize);
-    return wanted.some(item => comparable.length && (wildcard && item === '*' || comparable.includes(normalize(item)))) ? 'allow' : 'deny';
-  });
-}
-
-function attachmentScope(attachment, principal, entry, snapshot, context, expressions) {
+function attachmentScope(attachment, principal, entry, snapshot, context, expressions, resources) {
   const resource = entry.resource;
   const owner = attachment.account;
   const scope = attachment.scope;
@@ -826,14 +864,14 @@ function attachmentScope(attachment, principal, entry, snapshot, context, expres
     checks.push(selector.databaseId ? selector.databaseId === resource.parentId ? 'allow' : 'deny' : 'unknown');
   } else if (selector?.type === 'tagPolicy') {
     const saved = expressions.get(selector.expressionId);
-    const catalogId = selector.catalogId ?? saved?.catalogId;
+    const catalogId = selector.catalogId ?? catalogIdFor(saved, resources) ?? saved?.catalogId;
     if (catalogId && catalogId !== resource.catalogId || selector.resourceType && selector.resourceType !== 'table') return 'deny';
     const expression = selector.expression ?? savedExpression(saved);
     const tags = entry.tags ?? resource.tags;
     if (!isTagExpression(expression) || !isLfTags(tags)) checks.push('unknown');
     else {
       const missing = ['partial', 'unknown'].includes(scopeCompleteness(snapshot, 'tags', resource, owner)) ? 'unknown' : 'deny';
-      checks.push(...tagMatch(expression, tags, value => value.toLowerCase(), true).map(status => status === 'unknown' ? missing : status));
+      checks.push(...tagChecks(normalizeTags(expression), normalizeTags(tags)).map(status => status === 'unknown' ? missing : status));
     }
   } else checks.push('unknown');
   if (attachment.condition) {
@@ -919,14 +957,14 @@ function attachedPolicy(snapshot, resource, attachment) {
   return predicateRange(policy.predicate, resource, 'RLS', [active], policy.id);
 }
 
-function applicableRls(snapshot, principal, entry, context, expressions) {
+function applicableRls(snapshot, principal, entry, context, expressions, resources) {
   const resource = entry.resource;
   if (resource.type !== 'table') return { status: 'absent' };
   const crossAccount = resource.account !== principal.account;
   const groups = { local: [], producer: [], consumer: [], direct: [] };
   const possible = { local: [], producer: [], consumer: [], direct: [] };
   for (const attachment of snapshot.rlsAttachments ?? []) {
-    const status = attachmentScope(attachment, principal, entry, snapshot, context, expressions);
+    const status = attachmentScope(attachment, principal, entry, snapshot, context, expressions, resources);
     if (status === 'deny') continue;
     const route = !crossAccount ? 'local' : attachment.account === principal.account ? 'consumer'
       : attachment.scope?.type === 'principal' ? 'direct' : 'producer';
@@ -993,16 +1031,17 @@ function viewRange(resource) {
   return knownRange(resource.viewRangeKnown === true ? 'allow' : 'unknown', [note]);
 }
 
-export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = false, expressions } = {}) {
+export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = false, expressions, resources } = {}) {
   const resource = entry.resource;
   const context = query.context ?? {};
   const crossAccount = principal.account !== resource.account;
   const select = entry.select ?? [];
   const bypass = !crossAccount && select.some(path => path.super && path.status === 'allow' && !path.predicates?.length);
+  resources ??= new Map((snapshot.resources ?? []).map(item => [item.id, item]));
   const catalogId = Object.hasOwn(entry, 'catalogId') ? entry.catalogId
-    : catalogIdFor(resource, new Map((snapshot.resources ?? []).map(item => [item.id, item])));
+    : catalogIdFor(resource, resources);
   const rlsEntry = catalogId === resource.catalogId ? entry : { ...entry, resource: { ...resource, catalogId } };
-  const rls = bypass ? { status: 'absent' } : applicableRls(snapshot, principal, rlsEntry, context, expressions ?? savedExpressionRecords(snapshot));
+  const rls = bypass ? { status: 'absent' } : applicableRls(snapshot, principal, rlsEntry, context, expressions ?? savedExpressionRecords(snapshot), resources);
   const view = viewRange(resource);
   const missing = typeof entry.missing === 'string' ? decision(entry.missing) : entry.missing ?? decision('unknown');
   const prepared = select.map(path => {

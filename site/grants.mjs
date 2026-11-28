@@ -1,8 +1,8 @@
 import { msg } from './diagnostics.mjs'
 import { validatePredicate } from './rows.mjs'
-import { isLfTagValue, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs'
+import { normalizeTags, tagChecks, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs'
 import { lookupRequestAttribute, matchRequestAttribute } from './request-attributes.mjs'
-import { catalogIdFor, coversS3Path, deletedGlueObject, evaluateShare, locationPrefix, registrationFor, shareResourceIds } from './resource-facts.mjs'
+import { catalogIdFor, coversS3Path, deletedGlueObject, evaluateShare, locationPrefix, registrationFor, registrationLocations, shareResourceIds } from './resource-facts.mjs'
 import { evidenceId, recordIds } from './evidence.mjs'
 
 const docs = 'https://docs.aws.amazon.com/lake-formation/latest/dg/'
@@ -113,7 +113,7 @@ function contextFor(snapshot) {
     }
   }
   return {
-    snapshot, resources, principals, grants: mapById(snapshot.grants),
+    snapshot, resources, principals, locations: registrationLocations(snapshot), grants: mapById(snapshot.grants),
     filters: mapById(snapshot.filters), expressions: savedExpressionRecords(snapshot), shares: mapById(snapshot.shares),
     ancestors: new Map(), catalogIds: new Map(), tags: new Map(), compatibility: new Map(), regions: new Map(), registrations: new Map(), deleted: new Map(),
     sharedResources, unscopedShares,
@@ -159,16 +159,8 @@ function knownRegions(ctx, account) {
   return ctx.regions.get(account)
 }
 
-const normalizeTags = tags => Object.fromEntries(Object.entries(tags ?? {}).map(([key, value]) => [
-  key.toLowerCase(), isLfTagValue(value) ? (Array.isArray(value) ? value : [value]).map(item => item.toLowerCase()) : undefined,
-]))
-
 export function matchesTags(expression, tags) {
-  if (!isTagExpression(expression)) return false
-  const normalized = normalizeTags(tags)
-  return Object.entries(normalizeTags(expression)).every(([key, candidates]) => (
-    Object.hasOwn(normalized, key) && normalized[key]?.some(value => candidates.includes('*') || candidates.includes(value))
-  ))
+  return isTagExpression(expression) && tagChecks(normalizeTags(expression), normalizeTags(tags)).every(status => status === 'allow')
 }
 
 function tagsFor(ctx, resource) {
@@ -178,10 +170,9 @@ function tagsFor(ctx, resource) {
       .map(([key, values]) => [key, { values, resourceId: item.id }])))
     const valuesOf = assignments => Object.fromEntries(Object.entries(assignments)
       .map(([key, assignment]) => [key, assignment.values]))
-    const columnLfTags = Object.fromEntries((resource.columns ?? []).map(column => [column.name, {
-      ...lfTags, ...Object.fromEntries(Object.entries(normalizeTags(column.tags))
-        .map(([key, values]) => [key, { values, resourceId: resource.id, column: column.name }])),
-    }]))
+    const columnLfTags = Object.fromEntries((resource.columns ?? []).filter(column => Object.keys(column.tags ?? {}).length)
+      .map(column => [column.name, Object.fromEntries(Object.entries(normalizeTags(column.tags))
+        .map(([key, values]) => [key, { values, resourceId: resource.id, column: column.name }]))]))
     const columnTags = Object.fromEntries(Object.entries(columnLfTags).map(([name, assignments]) => [name, valuesOf(assignments)]))
     ctx.tags.set(resource.id, { tags: valuesOf(lfTags), columnTags, lfTags, columnLfTags, tagRecords: tagged.map(item => item.id) })
   }
@@ -228,12 +219,14 @@ function scopeMatch(ctx, selector, resource, grant) {
   const { tags, columnTags, tagRecords } = tagsFor(ctx, resource)
   const ids = [grant?.id, resource.id, selector.expressionId, ...tagRecords]
   if (!expression || account === undefined) return { ...matched, decision: result('unknown', 'R2', msg('grant.tagExpressionScope'), ids) }
-  const keys = Object.keys(normalizeTags(expression))
+  const normalized = normalizeTags(expression)
+  const keys = Object.keys(normalized)
   if ([tags, ...Object.values(columnTags)].some(assignments => keys.some(key => Object.hasOwn(assignments, key) && assignments[key] === undefined))) {
     return { ...matched, decision: result('unknown', 'R2', msg('grant.invalidTagAssignment'), ids, { kind: 'inputConflict' }) }
   }
-  const tableMatched = matchesTags(expression, tags)
-  const columns = resource.type === 'table' ? names.filter(name => matchesTags(expression, columnTags[name])) : names
+  const tableMatched = tagChecks(normalized, tags).every(status => status === 'allow')
+  const columns = resource.type === 'table' ? names.filter(name => Object.hasOwn(columnTags, name)
+    ? tagChecks(normalized, tags, columnTags[name]).every(status => status === 'allow') : tableMatched) : names
   if (!tableMatched && !columns.length) {
     if (['partial', 'unknown'].includes(completeness(ctx, 'tags', resource))) return { ...matched, decision: result('unknown', 'R2', msg('grant.partialTagAssignments'), ids) }
     return null
@@ -582,7 +575,7 @@ function creationLineage(ctx, resource) {
 }
 
 function resourceRegistration(ctx, resource) {
-  if (!ctx.registrations.has(resource.id)) ctx.registrations.set(resource.id, registrationFor(ctx.snapshot, resource))
+  if (!ctx.registrations.has(resource.id)) ctx.registrations.set(resource.id, registrationFor(ctx.snapshot, resource, ctx.resources, ctx.locations))
   return ctx.registrations.get(resource.id)
 }
 
@@ -829,7 +822,7 @@ function optionScopes(entry, action, matching) {
     const localOnly = path.localOnly || principal.account !== resource.account || crossAccountGrantUnsupported(resource, action, path.grant)
     const recipientScope = { type: localOnly ? 'sameAccount' : 'localOrEligibleExternal', account: principal.account }
     const iamPrerequisites = [{ action: 'lakeformation:GrantPermissions', status: 'unknown' }]
-    if (!localOnly && resource.type !== 'location') iamPrerequisites.push({ action: 'ram:CreateResourceShare', status: 'unknown', when: 'externalRam' })
+    if (!localOnly && !['location', 'udf'].includes(resource.type)) iamPrerequisites.push({ action: 'ram:CreateResourceShare', status: 'unknown', when: 'externalRam' })
     return {
       ...path.grantable, ...(action === 'SELECT' ? { columns: path.columns } : {}), predicates: path.predicates,
       recipientScope, iamPrerequisites,
