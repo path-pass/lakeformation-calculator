@@ -30,9 +30,9 @@ export default {
     "データベース、テーブル、列の有効な LF-Tag に照らして式を評価します。",
   ],
   "grant.unsupportedIdentityCenterAbac": [
-    "Identity Center 主体不适用 Lake Formation 的 ABAC 属性。",
-    "Lake Formation ABAC attributes do not apply to Identity Center principals.",
-    "Lake Formation の ABAC 属性は Identity Center プリンシパルに適用されません。",
+    "Identity Center 身份不适用 Lake Formation 的 ABAC 属性。",
+    "Lake Formation ABAC attributes do not apply to Identity Center identities.",
+    "Lake Formation の ABAC 属性は Identity Center アイデンティティに適用されません。",
   ],
   "grant.observedCondition": [
     "使用此请求已记录的条件判断。",
@@ -45,9 +45,9 @@ export default {
     "属性条件が記録されていません。",
   ],
   "grant.checkAttribute": [
-    "检查生效的 IAM 主体或会话属性 {key}。",
-    "Check effective IAM principal or session attribute {key}.",
-    "有効な IAM プリンシパルまたはセッションの属性 {key} を確認します。",
+    "检查生效的 IAM 身份或会话属性 {key}。",
+    "Check effective IAM identity or session attribute {key}.",
+    "有効な IAM アイデンティティまたはセッションの属性 {key} を確認します。",
   ],
   "grant.missingOrganizationMembership": [
     "未采集此账号的组织或 OU 成员关系。",
@@ -55,14 +55,14 @@ export default {
     "このアカウントが属する組織または OU が記録されていません。",
   ],
   "grant.missingGroupMembership": [
-    "未采集选定主体的有效组成员关系。",
-    "Effective group membership for the selected principal was not captured.",
-    "選択したプリンシパルの有効なグループメンバーシップが記録されていません。",
+    "未采集选定身份的有效组成员关系。",
+    "Effective group membership for the selected identity was not captured.",
+    "選択したアイデンティティの有効なグループメンバーシップが記録されていません。",
   ],
   "grant.principalMatched": [
-    "匹配选定主体、已知组或适用账号范围。",
-    "The selected principal, a known group, or an applicable account matched.",
-    "選択したプリンシパル、既知のグループ、または対象アカウントに一致しました。",
+    "匹配选定身份、已知组或适用账号范围。",
+    "The selected identity, a known group, or an applicable account matched.",
+    "選択したアイデンティティ、既知のグループ、または対象アカウントに一致しました。",
   ],
   "grant.checkIdentityMapping": [
     "检查身份集成及请求身份映射。",
@@ -95,7 +95,7 @@ export default {
     "標準の Lake Formation 登録モードのリソースをクロスアカウントで共有するには、IAMAllowedPrincipals の許可を取り消す必要があります。",
   ],
   "grant.crossAccountGrantUnsupported": [
-    "此资源类型、权限或受让主体类型不允许跨账号授权。",
+    "此资源类型、权限或受让身份类型不允许跨账号授权。",
     "This resource type, permission, or recipient type cannot be granted across accounts.",
     "このリソースタイプ、許可、または受け手の種類ではクロスアカウント付与ができません。",
   ],
@@ -125,9 +125,9 @@ export default {
     "ガバナンス対象の UDF は RAM を通じてクロスアカウントで共有できません。",
   ],
   "grant.externalPrincipalOptionUnsupported": [
-    "直接授予外部主体的权限不能带 grant option。",
-    "A grant directly to an external principal cannot include the grant option.",
-    "外部プリンシパルに直接付与する場合、付与オプションを含めることはできません。",
+    "直接授予外部身份的权限不能带 grant option。",
+    "A grant directly to an external identity cannot include the grant option.",
+    "外部アイデンティティに直接付与する場合、付与オプションを含めることはできません。",
   ],
   "grant.emrUdfPathUnverified": [
     "未确认 governed UDF 的跨账号 EMR EXECUTE 授权路径。",
@@ -190,9 +190,9 @@ export default {
     "上流の付与が循環参照しています。",
   ],
   "grant.upstreamGrantScopeMismatch": [
-    "上游授权不涵盖此资源、权限或接收账号主体。",
-    "The upstream grant does not cover this resource, permission, or recipient-account principal.",
-    "上流の付与は、このリソース、許可、または受信側アカウントのプリンシパルを対象としていません。",
+    "上游授权不涵盖此资源、权限或接收账号身份。",
+    "The upstream grant does not cover this resource, permission, or recipient-account identity.",
+    "上流の付与は、このリソース、許可、または受信側アカウントのアイデンティティを対象としていません。",
   ],
   "grant.noUpstreamColumnOverlap": [
     "列授权与上游范围没有重叠。",
@@ -255,9 +255,9 @@ export default {
     "明示的または属性ベースのオプトインに一致しました。",
   ],
   "grant.dataZoneProjectOptIn": [
-    "AmazonDataZoneProject 标签使主体对 Catalog 资源启用 opt-in。",
-    "The AmazonDataZoneProject tag opts the principal in for Catalog resources.",
-    "AmazonDataZoneProject タグにより、プリンシパルが Catalog リソースにオプトインします。",
+    "AmazonDataZoneProject 标签使身份对 Catalog 资源启用 opt-in。",
+    "The AmazonDataZoneProject tag opts the identity in for Catalog resources.",
+    "AmazonDataZoneProject タグにより、アイデンティティが Catalog リソースにオプトインします。",
   ],
   "grant.noOptIn": [
     "未找到适用的 opt-in。",
@@ -275,9 +275,9 @@ export default {
     "同一アカウント内の All Tables 付与により、データベースへの DESCRIBE が暗黙的に許可されます。",
   ],
   "grant.tooManyEffectiveDataFilters": [
-    "同一主体和表的有效数据过滤器超过 100 个，快照未注明哪些生效。",
-    "More than 100 data filters apply to this principal and table, and the snapshot does not identify which are active.",
-    "このプリンシパルとテーブルに対して 100 を超えるデータフィルターがあり、どれが有効かスナップショットに記録されていません。",
+    "同一身份和表的有效数据过滤器超过 100 个，场景未注明哪些生效。",
+    "More than 100 data filters apply to this identity and table, and the scenario does not identify which are active.",
+    "このアイデンティティとテーブルに対して 100 を超えるデータフィルターがあり、どれが有効かシナリオに記録されていません。",
   ],
   "grant.creatorImplicitPermissions": [
     "对象创建者保留对此对象的隐含权限。",
@@ -330,9 +330,9 @@ export default {
     "アカウントレベルのテーブル作成の証拠がないため、受信側の管理者がアクセスを再付与できるか確認できません。",
   ],
   "grant.objectDescribeFromPermission": [
-    "本账号 IAM 主体的适用对象权限派生 DESCRIBE。",
-    "An applicable object permission for a same-account IAM principal implies DESCRIBE.",
-    "同一アカウント内の IAM プリンシパルが対象オブジェクトへの許可を持つ場合、DESCRIBE が暗黙的に許可されます。",
+    "本账号 IAM 身份的适用对象权限派生 DESCRIBE。",
+    "An applicable object permission for a same-account IAM identity implies DESCRIBE.",
+    "同一アカウント内の IAM アイデンティティが対象オブジェクトへの許可を持つ場合、DESCRIBE が暗黙的に許可されます。",
   ],
   "grant.databaseVisibilityFromTablePermission": [
     "本账号的表授权使其数据库可见。",
@@ -395,14 +395,14 @@ export default {
     "リクエストの範囲を対象とする、再付与可能な既知の許可がありません。",
   ],
   "grant.regrantWithinRecipientAccount": [
-    "接收方仅可向其账号内的具体主体转授。",
-    "The share recipient can regrant only to individual principals in its own account.",
-    "共有の受信側は、自分のアカウント内の個別プリンシパルにのみ再付与できます。",
+    "接收方仅可向其账号内的具体身份转授。",
+    "The share recipient can regrant only to individual identities in its own account.",
+    "共有の受信側は、自分のアカウント内の個別アイデンティティにのみ再付与できます。",
   ],
   "grant.sharedDbCreatedTableSameAccountRegrant": [
-    "在共享数据库中创建的表只可向己方账号内主体转授权限。",
-    "Permissions on a table created in a shared database can only be regranted to principals in the grantor’s own account.",
-    "共有データベース内で作成したテーブルへの許可は、付与者と同じアカウントのプリンシパルにのみ再付与できます。",
+    "在共享数据库中创建的表只可向己方账号内身份转授权限。",
+    "Permissions on a table created in a shared database can only be regranted to identities in the grantor’s own account.",
+    "共有データベース内で作成したテーブルへの許可は、付与者と同じアカウントのアイデンティティにのみ再付与できます。",
   ],
   "grant.adminMayProposeGrant": [
     "本账号数据湖管理员可以授予此对象的权限，实际请求仍需通过 IAM 检查。",
@@ -455,9 +455,9 @@ export default {
     "提案された許可または付与オプションは、このリソースタイプには無効です。",
   ],
   "grant.superUserCatalogOnly": [
-    "SUPER_USER 仅可授予本账号指定主体，且仅适用于非默认 Catalog。",
-    "SUPER_USER can only be granted to a specific principal in the same account for a non-default Catalog.",
-    "SUPER_USER は、既定以外の Catalog に対して、同一アカウント内の特定のプリンシパルにのみ付与できます。",
+    "SUPER_USER 仅可授予本账号指定身份，且仅适用于非默认 Catalog。",
+    "SUPER_USER can only be granted to a specific identity in the same account for a non-default Catalog.",
+    "SUPER_USER は、既定以外の Catalog に対して、同一アカウント内の特定のアイデンティティにのみ付与できます。",
   ],
   "grant.proposedAbacUnsupported": [
     "ABAC 不支持 LF-Tag 策略授权、Identity Center 授权或 grant option。",
@@ -470,9 +470,9 @@ export default {
     "有効な LF-Tag 式の内容が記録されていません。",
   ],
   "grant.udfPrincipalFullSelectOnly": [
-    "UDF 主体的自定义表授权仅支持整表 SELECT。",
-    "Custom table grants to UDF principals support only full-table SELECT.",
-    "UDF プリンシパルに対するカスタムのテーブル付与では、テーブル全体への SELECT のみがサポートされます。",
+    "UDF 身份的自定义表授权仅支持整表 SELECT。",
+    "Custom table grants to UDF identities support only full-table SELECT.",
+    "UDF アイデンティティに対するカスタムのテーブル付与では、テーブル全体への SELECT のみがサポートされます。",
   ],
   "grant.missingProposedGrantFilter": [
     "未采集拟议授权引用的过滤器。",
@@ -485,9 +485,9 @@ export default {
     "受け手の現在の付与が、提案された一部の列への許可またはテーブル管理許可と競合します。",
   ],
   "grant.dataFilterLimit": [
-    "每张表对同一主体最多可授予 100 个数据过滤器。",
-    "Each principal can be granted up to 100 data filters per table.",
-    "1 人のプリンシパルに付与できるデータフィルターは、テーブルごとに最大 100 個です。",
+    "每张表对同一身份最多可授予 100 个数据过滤器。",
+    "Each identity can be granted up to 100 data filters per table.",
+    "1 人のアイデンティティに付与できるデータフィルターは、テーブルごとに最大 100 個です。",
   ],
   "grant.dataFilterRequiresTable": [
     "视图、资源链接及其它非表资源不能作为数据过滤器目标。",
@@ -495,14 +495,14 @@ export default {
     "ビュー、リソースリンクなど、テーブル以外のリソースはデータフィルターの対象にできません。",
   ],
   "grant.proposalMissingInputs": [
-    "未提供拟议授权的受让主体、选择器或权限。",
-    "The proposed grant is missing a recipient principal, selector, or permission.",
-    "提案された付与に受け手のプリンシパル、セレクター、または許可が指定されていません。",
+    "未提供拟议授权的受让身份、选择器或权限。",
+    "The proposed grant is missing a recipient identity, selector, or permission.",
+    "提案された付与に受け手のアイデンティティ、セレクター、または許可が指定されていません。",
   ],
   "grant.recipientIdentityUnverified": [
-    "未采集受让主体的账号或类型。",
-    "The recipient principal’s account or type was not captured.",
-    "受け手のプリンシパルのアカウントまたは種類が記録されていません。",
+    "未采集受让身份的账号或类型。",
+    "The recipient identity’s account or type was not captured.",
+    "受け手のアイデンティティのアカウントまたは種類が記録されていません。",
   ],
   "grant.proposalScopeUnresolved": [
     "无法确定拟议授权所针对的组织、区域或资源范围。",

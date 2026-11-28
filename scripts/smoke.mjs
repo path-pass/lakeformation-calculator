@@ -1,14 +1,16 @@
+// Serves the built site (dist/) under a GitHub Pages project subpath and checks direct hits, refresh,
+// the CSP, and that every CSS/JS/worker asset loads through a relative URL.
+// Run `npm run build` first. With --serve it only prints a local URL for manual checks.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { fileURLToPath } from 'node:url';
+import { contentSecurityPolicy } from './csp.mjs';
 
 const base = '/lakeformation-calculator/';
-const directory = new URL('../site/', import.meta.url);
-const files = new Set(await readdir(directory));
-const media = { html: 'text/html', mjs: 'text/javascript', css: 'text/css', json: 'application/json' };
+const directory = new URL('../dist/', import.meta.url);
+const files = new Set((await readdir(directory, { recursive: true })).map(name => name.split('\\').join('/')));
+const media = { html: 'text/html', js: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', json: 'application/json' };
 const server = createServer(async (request, response) => {
   const { pathname } = new URL(request.url, 'http://127.0.0.1');
   const name = pathname.slice(base.length) || 'index.html';
@@ -33,46 +35,43 @@ if (process.argv.includes('--serve')) {
 } else {
   try {
     for (const file of files) {
-      assert.match(file, /^[\w-]+\.(?:html|mjs|css|json)$/, `Unexpected Pages asset: ${file}`);
-      if (file.endsWith('.mjs')) {
-        execFileSync(process.execPath, ['--check', fileURLToPath(new URL(file, directory))]);
-      }
+      if (!file.includes('.')) continue;
+      assert.match(file, /^(?:assets\/)?[\w.-]+\.(?:html|js|css|svg)$/, `Unexpected Pages asset: ${file}`);
     }
-    const pages = await Promise.all([fetch(site), fetch(site)]);
+    const pages = await Promise.all([fetch(site), fetch(new URL('index.html', site))]);
     assert.deepEqual(pages.map(response => response.status), [200, 200]);
     const [html, refresh] = await Promise.all(pages.map(response => response.text()));
     assert.equal(html, refresh);
-    assert.match(html, /<title data-i18n="ui\.title">Lake Formation Permissions Simulator<\/title>/);
-    assert.equal((await fetch(new URL('/app.mjs', origin))).status, 404);
+    const csp = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/);
+    assert.equal(csp?.[1], contentSecurityPolicy, 'The built page keeps the CSP unchanged');
+    assert.doesNotMatch(html, /<style|\sstyle="/, 'No inline styles in the page');
+    assert.doesNotMatch(html.replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/g, ''), /<script/, 'No inline scripts');
+    assert.equal((await fetch(new URL('/index.html', origin))).status, 404);
     const loaded = new Set();
     async function readAsset(reference, parent) {
-      assert.match(reference, /^\.\/[\w-]+\.(mjs|css)$/, `Asset must be relative: ${reference}`);
+      assert.match(reference, /^\.\.?\/[\w./-]+\.(js|css|svg)$|^[\w.-]+\.js$/, `Asset must be relative: ${reference}`);
       const url = new URL(reference, parent);
       assert.equal(url.origin, origin);
-      assert.ok(url.pathname.startsWith(base));
+      assert.ok(url.pathname.startsWith(base), url.href);
       if (loaded.has(url.href)) return;
       loaded.add(url.href);
       const response = await fetch(url);
       assert.equal(response.status, 200, url.href);
+      const text = await response.text();
       if (reference.endsWith('.css')) {
         assert.match(response.headers.get('Content-Type'), /^text\/css/);
-        assert.doesNotMatch(await response.text(), /@import|url\(/i);
-      } else {
+        assert.doesNotMatch(text, /@import|url\(/i);
+      } else if (reference.endsWith('.js')) {
         assert.match(response.headers.get('Content-Type'), /^text\/javascript/);
-        const code = await response.text();
-        for (const match of code.matchAll(/(?:^|\n)\s*(?:import|export) .*? from ['"]([^'"]+)['"]/g)) {
-          await readAsset(match[1], url);
-        }
-        for (const match of code.matchAll(/new Worker\(new URL\(['"]([^'"]+)['"], import\.meta\.url\)/g)) {
-          await readAsset(match[1], url);
-        }
+        for (const match of text.matchAll(/(?:import|from)\s*["'](\.\.?\/[^"']+)["']/g)) await readAsset(match[1], url);
+        for (const match of text.matchAll(/new URL\(\s*[`"']([^`"']+\.js)[`"']\s*,\s*import\.meta\.url\)/g)) await readAsset(match[1], url);
       }
     }
-    for (const match of html.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="([^"]+)"/g)) {
-      await readAsset(match[1], site);
-    }
-    assert.equal(loaded.size, [...files].filter(file => /\.(mjs|css)$/.test(file)).length);
-    console.log(`Pages subpath direct hit and refresh passed; checked ${loaded.size} relative CSS/JS assets.`);
+    for (const match of html.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="([^"]+)"/g)) await readAsset(match[1], site);
+    const assets = [...files].filter(file => /\.(js|css|svg)$/.test(file));
+    assert.equal(loaded.size, assets.length, 'Every built asset is reachable from the page');
+    assert.ok([...loaded].some(url => /browser-worker/.test(url)), 'The calculation worker is part of the build');
+    console.log(`Pages subpath direct hit and refresh passed; checked ${loaded.size} relative assets, the worker, and the CSP.`);
   } finally {
     server.close();
   }

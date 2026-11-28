@@ -1,0 +1,168 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button, Group, Modal, Text, Textarea } from '@mantine/core';
+import { demoSnapshot } from '../site/demo.mjs';
+import { useI18n } from './i18n.jsx';
+import { requestWork, issuesOf, download } from './work.js';
+import { buildRequest, clearMissing, defaultQuestion, questionProblems, resultKey } from './model/question.js';
+import { TopBar } from './components/TopBar.jsx';
+import { AskPage } from './components/AskPage.jsx';
+import { AnswerPage } from './components/AnswerPage.jsx';
+import { ScenarioPage } from './components/ScenarioPage.jsx';
+import { Issues, useScrollLock } from './components/common.jsx';
+
+const blankSnapshot = () => ({ schemaVersion: 1, resources: [], principals: [], grants: [] });
+
+export function App({ locale, onLocale }) {
+  const { t } = useI18n();
+  const [scenario, setScenario] = useState(() => ({ snapshot: structuredClone(demoSnapshot), version: 1, label: 'example', edited: false }));
+  const [question, setQuestion] = useState(defaultQuestion);
+  const [page, setPage] = useState('ask');
+  const [scenarioSection, setScenarioSection] = useState('grants');
+  const [answer, setAnswer] = useState({ status: 'idle' });
+  const [jsonOpen, setJsonOpen] = useState(false);
+  const [replace, setReplace] = useState(undefined);
+  const [notice, setNotice] = useState(undefined);
+  const work = useRef(undefined);
+  const fileInput = useRef(null);
+  useScrollLock(!!replace);
+
+  const key = resultKey(scenario.version, question);
+  const problems = useMemo(() => questionProblems(question, scenario.snapshot), [question, scenario.snapshot]);
+  const canAnswer = problems.length === 0;
+  // A result counts only for the scenario version and question that produced it.
+  const current = answer.key === key ? answer : { status: 'idle' };
+  const ready = current.status === 'ready';
+
+  const run = useCallback(() => {
+    work.current?.abort();
+    if (!canAnswer) return;
+    const controller = new AbortController();
+    work.current = controller;
+    setAnswer({ status: 'busy', key });
+    let request;
+    try { request = buildRequest(question, scenario.snapshot); } catch (error) {
+      setAnswer({ status: 'error', key, issues: issuesOf(error) });
+      return;
+    }
+    requestWork('simulate', request, controller.signal).then(value => {
+      if (!controller.signal.aborted) setAnswer({ status: 'ready', key, result: value.result, download: value.download });
+    }, error => {
+      if (!controller.signal.aborted) setAnswer({ status: 'error', key, issues: issuesOf(error) });
+    });
+  }, [canAnswer, key, question, scenario.snapshot]);
+
+  // On the answer page every change of scenario or question recomputes; old results are never shown meanwhile.
+  useEffect(() => {
+    if (page === 'answer' && answer.key !== key) run();
+  }, [page, key, answer.key, run]);
+
+  const go = target => {
+    if (target === 'answer' && !canAnswer) return;
+    setPage(target);
+    window.scrollTo?.(0, 0);
+  };
+
+  const updateScenario = (snapshot, label) => setScenario(previous => ({
+    snapshot, version: previous.version + 1, label: label ?? previous.label, edited: label === undefined ? true : false,
+  }));
+
+  // A different scenario starts with empty selections where its ids do not exist; "deleted" is only for edits.
+  const loadSnapshot = (snapshot, label, nextPage = 'ask') => {
+    updateScenario(snapshot, label);
+    setQuestion(label === 'example' ? defaultQuestion() : previous => clearMissing(previous, snapshot));
+    setPage(nextPage);
+  };
+
+  const askReplace = action => (scenario.edited ? setReplace(() => action) : action());
+
+  const menu = {
+    loadExample: () => askReplace(() => loadSnapshot(structuredClone(demoSnapshot), 'example')),
+    newBlank: () => askReplace(() => loadSnapshot(blankSnapshot(), 'blank')),
+    importJson: () => askReplace(() => fileInput.current?.click()),
+    editJson: () => setJsonOpen(true),
+    exportScenario: () => download('lake-formation-scenario.json', new Blob([JSON.stringify(scenario.snapshot, null, 2) + '\n'], { type: 'application/json' })),
+    exportResult: () => ready && current.download && download('lake-formation-result.json', current.download),
+    canExportResult: ready && !!current.download,
+  };
+
+  const importFile = async event => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    // The worker checks the size limit and validates the whole scenario.
+    try {
+      const next = await requestWork('parse', { file });
+      loadSnapshot(next, file.name);
+      setNotice(undefined);
+    } catch (error) {
+      setNotice({ issues: issuesOf(error) });
+    }
+  };
+
+  return (
+    <>
+      <a className="skip-link" href="#main">{t('app.skip')}</a>
+      <TopBar page={page} onStep={go} canAnswer={canAnswer} locale={locale} onLocale={onLocale} menu={menu} />
+      <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={importFile} />
+      <main id="main" tabIndex={-1}>
+        {notice && <div className="wrap"><Issues issues={notice.issues} onClose={() => setNotice(undefined)} /></div>}
+        {page === 'ask' && (
+          <AskPage scenario={scenario} question={question} setQuestion={setQuestion} problems={problems}
+            onAnswer={() => go('answer')} onEditScenario={section => { if (section) setScenarioSection(section); go('scenario'); }}
+            onLoadExample={menu.loadExample} onScenario={snapshot => updateScenario(snapshot)} />
+        )}
+        {page === 'answer' && (
+          <AnswerPage scenario={scenario} question={question} setQuestion={setQuestion} answer={current}
+            onRetry={run} onAsk={() => go('ask')} onEditScenario={section => { if (section) setScenarioSection(section); go('scenario'); }}
+            onScenario={updateScenario} />
+        )}
+        {page === 'scenario' && (
+          <ScenarioPage scenario={scenario} question={question} section={scenarioSection} setSection={setScenarioSection}
+            onChange={snapshot => updateScenario(snapshot)} onBack={() => go('ask')} />
+        )}
+      </main>
+      <JsonModal opened={jsonOpen} snapshot={scenario.snapshot} onClose={() => setJsonOpen(false)}
+        onApply={next => { updateScenario(next); setJsonOpen(false); }} />
+      <Modal opened={!!replace} onClose={() => setReplace(undefined)} title={t('app.replace.title')} lockScroll={false}>
+        <Text>{t('app.replace.body')}</Text>
+        <Group justify="flex-end" mt="md">
+          <Button variant="default" onClick={menu.exportScenario}>{t('app.menu.exportScenario')}</Button>
+          <Button variant="default" onClick={() => setReplace(undefined)}>{t('app.cancel')}</Button>
+          <Button color="red" onClick={() => { const action = replace; setReplace(undefined); action(); }}>{t('app.replace.confirm')}</Button>
+        </Group>
+      </Modal>
+    </>
+  );
+}
+
+function JsonModal({ opened, snapshot, onClose, onApply }) {
+  const { t } = useI18n();
+  const [text, setText] = useState('');
+  const [issues, setIssues] = useState(undefined);
+  const [busy, setBusy] = useState(false);
+  useScrollLock(opened);
+  useEffect(() => {
+    if (opened) { setText(JSON.stringify(snapshot, null, 2)); setIssues(undefined); }
+  }, [opened, snapshot]);
+  const apply = async () => {
+    setBusy(true);
+    try {
+      onApply(await requestWork('parse', { text }));
+    } catch (error) {
+      setIssues(issuesOf(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal opened={opened} onClose={onClose} title={t('app.json.title')} size="xl" lockScroll={false}>
+      <Textarea aria-label={t('app.json.label')} value={text} onChange={event => setText(event.currentTarget.value)}
+        autosize minRows={16} maxRows={28} spellCheck={false} classNames={{ input: 'code-input' }} />
+      {issues && <Issues issues={issues} />}
+      <Group justify="flex-end" mt="md">
+        <Button variant="default" onClick={onClose}>{t('app.cancel')}</Button>
+        <Button onClick={apply} loading={busy}>{t('app.json.apply')}</Button>
+      </Group>
+    </Modal>
+  );
+}

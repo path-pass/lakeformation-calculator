@@ -3,6 +3,7 @@ import ui from './messages-ui.mjs';
 import grants from './messages-grants.mjs';
 import operations from './messages-operations.mjs';
 import rows from './messages-rows.mjs';
+import app from './messages-app.mjs';
 
 export const languages = [
   { code: 'zh-CN', label: '简体中文' },
@@ -10,7 +11,7 @@ export const languages = [
   { code: 'ja', label: '日本語' },
 ];
 
-const groups = [ui, grants, operations, rows];
+const groups = [ui, grants, operations, rows, app];
 export const messages = Object.fromEntries(languages.map(({ code }, index) => [
   code, Object.fromEntries(groups.flatMap(group => Object.entries(group).map(([key, strings]) => [key, strings[index]]))),
 ]));
