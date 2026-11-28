@@ -1,8 +1,9 @@
-import { DiagnosticError, msg } from './diagnostics.mjs';
-import { isLfTags, isLfTagValue, isTagExpression } from './lf-tag-input.mjs';
+import { DiagnosticError, msg, parseJson } from './diagnostics.mjs';
+import { isLfTags, isLfTagValue, isSavedExpressionRecord, isTagExpression } from './lf-tag-input.mjs';
 import { MAX_MATCH_LENGTH } from './matching.mjs';
 import { isBoundedColumnType } from './rows.mjs';
 import { simulationBudgetError, simulationWork } from './work-budget.mjs';
+import { catalogIdFor, locationPrefix } from './resource-facts.mjs';
 
 const collections = [
   'resources', 'principals', 'grants', 'filters', 'expressions', 'optIns', 'shares', 'locations',
@@ -129,7 +130,7 @@ export function validateSnapshot(snapshot) {
           path + '.baseTables', 'baseTables');
         }
       }
-      if (name === 'expressions' || name === 'resources' && record.type === 'lfTagExpression') {
+      if (isSavedExpressionRecord(record, name)) {
         for (const field of ['expression', 'tags', 'body']) {
           if (record[field] !== undefined) expect(isTagExpression(record[field]), path + '.' + field,
             'tagExpression');
@@ -186,6 +187,10 @@ export function validateSnapshot(snapshot) {
         if (record[key] !== undefined) expect(string(record[key]) && record[key].length <= MAX_MATCH_LENGTH,
           path + '.' + key, 'pathLength', { limit: MAX_MATCH_LENGTH });
       }
+      if (name === 'locations' || name === 'resources' && record.type === 'location') {
+        const { conflict } = locationPrefix(record);
+        if (conflict) expect(false, path + '.' + conflict, 'locationPrefixConflict');
+      }
       if (name === 'iam') {
         matchInputs(record, path);
         for (const field of ['action', 'principalId', 'resource']) expect(string(record[field]), path + '.' + field, 'string');
@@ -203,6 +208,20 @@ export function validateSnapshot(snapshot) {
       }
     });
   }
+  function catalogScope(record, path, allowUncollected = false) {
+    if (record.catalogId === undefined) return;
+    const declared = byResourceId.get(record.catalogId);
+    const includeLinks = !allowUncollected && declared?.type === 'catalogLink';
+    const implied = catalogIdFor(byResourceId.get(record.parentId), byResourceId, { includeLinks });
+    const validCatalog = declared ? (declared.type === 'catalog' || includeLinks)
+      && (record.account === undefined || record.account === declared.account)
+      && (record.region === undefined || record.region === declared.region) : allowUncollected;
+    expect(validCatalog && (!implied || implied === record.catalogId || record.type === 'catalog' && declared === record),
+      path + '.catalogId', 'catalogConflict');
+  }
+  if (Array.isArray(snapshot.rlsPolicies)) snapshot.rlsPolicies.forEach((policy, index) => {
+    if (object(policy)) catalogScope(policy, `rlsPolicies[${index}]`, true);
+  });
   if (Array.isArray(snapshot.resources)) snapshot.resources.forEach((resource, index) => {
     if (!object(resource)) return;
     const paths = [resource.parentId, resource.catalogId].filter(id => id !== undefined && id !== resource.id);
@@ -212,6 +231,7 @@ export function validateSnapshot(snapshot) {
       expect(ancestor && ancestor.account === resource.account && ancestor.region === resource.region,
         `resources[${index}].${id === resource.parentId ? 'parentId' : 'catalogId'}`, 'scopeParent');
     }
+    catalogScope(resource, `resources[${index}]`);
     const visited = new Set([resource.id]);
     let current = resource;
     while (current) {
@@ -247,12 +267,7 @@ export function validateSnapshot(snapshot) {
 
 export function parseSnapshot(text) {
   if (new TextEncoder().encode(text).length > maxSnapshotBytes()) throw new DiagnosticError(msg('input.snapshotSize'));
-  let snapshot;
-  try {
-    snapshot = JSON.parse(text.replace(/^\uFEFF/, ''));
-  } catch {
-    throw new DiagnosticError(msg('input.jsonSyntax'));
-  }
+  const snapshot = parseJson(text.replace(/^\uFEFF/, ''));
   const errors = validateSnapshot(snapshot);
   if (errors.length) throw new DiagnosticError(errors);
   return snapshot;

@@ -89,6 +89,7 @@ export default {
   'row.referenceLifecycleUnknown': ['RLS 引用表 {table} 的标识或生命周期尚未采集', 'The identity or lifecycle of RLS reference table {table} has not been collected', 'RLS の参照テーブル {table} の識別情報またはライフサイクルが収集されていません'],
   'row.referenceNeedsQualifiedName': ['RLS 子查询引用表必须使用限定名', 'RLS subqueries require qualified reference table names', 'RLS のサブクエリでは参照テーブルに修飾名が必要です'],
   'row.referenceScopeUnresolved': ['无法解析 RLS 子查询引用表的完整范围', 'The complete set of reference tables in the RLS subquery could not be resolved', 'RLS のサブクエリが参照するテーブルをすべて特定できません'],
+  'row.unsupportedRlsJoin': ['RLS 子查询不支持逗号分隔的 FROM 或 CROSS JOIN。', 'RLS subqueries do not support comma-separated FROM clauses or CROSS JOIN.', 'RLS サブクエリではカンマ区切りの FROM 句と CROSS JOIN はサポートされていません。'],
   'row.requestTimeMissing': ['尚未采集请求时点，无法确定 UTC CURRENT_DATE', 'The request time is missing, so UTC CURRENT_DATE cannot be determined', 'リクエスト時刻が不明なため、UTC の CURRENT_DATE を特定できません'],
   'row.rlsFunctionUnsupported': ['RLS 不支持函数 {name}', 'RLS does not support function {name}', 'RLS は関数 {name} をサポートしていません'],
   'row.rlsNullComparison': ['RLS 中需使用 IS NULL 比较 NULL', 'Use IS NULL to check for NULL in an RLS predicate', 'RLS の述語で NULL を確認するには IS NULL を使用します'],

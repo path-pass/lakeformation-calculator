@@ -22,3 +22,17 @@ export function isLfTags(value) {
 export function savedExpression(record) {
   return record?.expression ?? record?.tags ?? record?.body;
 }
+
+export function isSavedExpressionRecord(record, collection) {
+  return collection === 'expressions' || collection === 'resources' && record?.type === 'lfTagExpression';
+}
+
+export function savedExpressionRecords(snapshot) {
+  const records = new Map();
+  for (const collection of ['resources', 'expressions']) {
+    for (const record of snapshot[collection] ?? []) {
+      if (isSavedExpressionRecord(record, collection)) records.set(record.id, record);
+    }
+  }
+  return records;
+}

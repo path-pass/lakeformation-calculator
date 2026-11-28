@@ -20,3 +20,9 @@ export function lookupRequestAttribute(principal, context, key) {
   }
   return { status: context?.attributesComplete === true ? 'absent' : 'uncollected' };
 }
+
+export function matchRequestAttribute(principal, context, key, candidates) {
+  const { status, value } = lookupRequestAttribute(principal, context, key);
+  if (status === 'uncollected' || !Array.isArray(candidates) || !candidates.every(item => typeof item === 'string')) return 'unknown';
+  return status === 'available' && typeof value === 'string' && candidates.includes(value) ? 'allow' : 'deny';
+}

@@ -17,3 +17,19 @@ export class DiagnosticError extends Error {
     this.issues = issues;
   }
 }
+
+export function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    const location = /\bline (\d+) column (\d+)\)?(?: of the JSON data)?$/i.exec(error.message);
+    if (location) throw new DiagnosticError(msg('input.jsonSyntaxAt', { line: Number(location[1]), column: Number(location[2]) }));
+    const position = /\bat position (\d+)$/.exec(error.message)?.[1];
+    if (position !== undefined || error.message === 'Unexpected end of JSON input') {
+      const lines = text.slice(0, position === undefined ? text.length : Number(position)).split(/\r\n|\r|\n/);
+      throw new DiagnosticError(msg('input.jsonSyntaxAt', { line: lines.length, column: lines.at(-1).length + 1 }));
+    }
+    throw new DiagnosticError(msg('input.jsonSyntax'));
+  }
+}

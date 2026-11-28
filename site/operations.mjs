@@ -1,7 +1,7 @@
 import { msg } from './diagnostics.mjs'
 import { isOrdinaryAthenaView, validateAttachmentColumns, validatePredicate } from './rows.mjs'
-import { coversS3Path, deletedGlueObject, locationPath, locationsCovering, registrationFor, s3Path } from './resource-facts.mjs'
-import { isTagExpression } from './lf-tag-input.mjs'
+import { catalogIdFor, coversS3Path, deletedGlueObject, locationPath, locationsCovering, registrationFor, s3Path } from './resource-facts.mjs'
+import { isTagExpression, savedExpressionRecords } from './lf-tag-input.mjs'
 import { MAX_MATCH_LENGTH } from './matching.mjs'
 import { evidenceId, recordIds } from './evidence.mjs'
 
@@ -106,7 +106,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     }
     return chain
   }
-  const catalogOf = item => ancestry(item).find(ancestor => ancestor.type === 'catalog')
+  const catalogOf = item => object(catalogIdFor(item, index))
   const rootOf = item => ancestry(item).filter(ancestor => ancestor.type === 'catalog').at(-1)
   const datashare = item => ancestry(item).some(ancestor => ancestor.federation === 'redshiftDatashare')
   const region = query.region ?? operation.region ?? operation.rawTarget?.region
@@ -319,6 +319,12 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     let database = inputDatabase
     let viaDatabaseLink = false
     const creatingTableLink = type === 'CreateTable' && operation.proposedResource?.type === 'tableLink'
+    const wrongGetTableType = (...items) => finding('getTableType', 'deny', msg('operation.glueGetTableTypeMismatch'),
+      glue + 'webapi/API_GetTable.html', items.map(candidate => candidate?.id), 'R6', 'inputConflict')
+    if (type === 'GetTable' && item && !tableTypes.has(item.type) &&
+      !(item.type === 'databaseLink' && item.id === database?.id)) {
+      return { decision: wrongGetTableType(item) }
+    }
     if (principal.type === 'saml' && (linkTypes.has(item?.type) || linkTypes.has(database?.type) || linkTypes.has(operation.proposedResource?.type))) {
       return { decision: finding('samlLink', 'deny', msg('operation.samlLinkUnsupported'), source.region, [item?.id, database?.id], 'R6') }
     }
@@ -332,7 +338,10 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (operation.catalogId) {
       const requestedCatalog = object(operation.catalogId)
       const localEntry = tableOperation ? database ?? item : item
-      const actualCatalog = ancestry(localEntry).find(candidate => ['catalog', 'catalogLink'].includes(candidate.type))
+      const localCatalogId = catalogIdFor(localEntry, index, { includeLinks: true })
+      const tableCatalogId = database?.type === 'database' && item?.parentId === database.id
+        ? catalogIdFor(item, index, { includeLinks: true }) : undefined
+      const actualCatalog = object(localCatalogId ?? tableCatalogId)
       if (!requestedCatalog || localEntry && !actualCatalog) return { decision: unresolved('catalog', operation.catalogId) }
       if (!['catalog', 'catalogLink'].includes(requestedCatalog.type) || actualCatalog && requestedCatalog.id !== actualCatalog.id) {
         return { decision: finding('catalogMismatch', 'deny', msg('operation.glueCatalogMismatch'), source.routes,
@@ -347,6 +356,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       const routed = follow(link)
       checks.push(routeLink(link, type), routed.decision)
       if (!routed.target) return { decision: together(...checks) }
+      if (type === 'GetTable' && routed.target.type !== 'database') {
+        return { decision: together(...checks, wrongGetTableType(link, routed.target)) }
+      }
       database = routed.target
       viaDatabaseLink = true
       if (!item || item.id === link.id || item.parentId === link.id) {
@@ -414,6 +426,12 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     }
 
     if (!item) return { decision: together(...checks, unresolved(type, id)) }
+    if (type === 'GetTable') {
+      const linkTarget = item.type === 'tableLink' ? object(item.targetId) : undefined
+      if (!tableTypes.has(item.type) || linkTarget && !['table', 'view'].includes(linkTarget.type)) {
+        return { decision: together(...checks, wrongGetTableType(initial, item, linkTarget)) }
+      }
+    }
     const gone = deleted(item)
     if (gone) return { decision: together(...checks, finding('deletedTarget', 'deny', msg('operation.objectDeleted'), source.routes, [item.id, gone.id], 'R6')) }
     if (reading) return { target: item, decision: together(...checks, metadata(item, type)) }
@@ -668,9 +686,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (isAthena) evaluateAthenaRequest(mode, actor, item, checks, link)
   }
 
+  const workgroupRegion = typeof operation.workgroupArn === 'string' ?
+    /^arn:[^:]+:athena:([^:]+):[^:]+:workgroup\/.+/.exec(operation.workgroupArn)?.[1] : undefined
   const athenaDefaultDatabase = (actor, item, link) => {
-    const workgroupRegion = typeof operation.workgroupArn === 'string' && operation.workgroupArn.startsWith('arn:') ?
-      operation.workgroupArn.split(':')[3] : undefined
     const requestRegion = region ?? workgroupRegion ?? link?.region ?? (item.account === principal.account ? item.region : undefined)
     const localEntry = link ?? (item.account === principal.account ? item : undefined)
     const requestCatalog = catalogOf(localEntry) ?? rootCatalog({ account: principal.account, region: requestRegion })
@@ -704,6 +722,10 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   }
 
   const evaluateAthenaRequest = (mode, actor, item, checks, link) => {
+    if (region && workgroupRegion && region !== workgroupRegion) {
+      add('workgroupRegion', finding('workgroupRegion', 'deny',
+        msg('operation.athenaWorkgroupRegionMismatch', { region, workgroupRegion }), source.athenaIam, [], 'R8', 'inputConflict'))
+    }
     if (['iam', 'iamPropagation'].includes(mode)) {
       add('startQuery', iam('athena:StartQueryExecution', operation.workgroupArn, principalId, 'startQuery', operation.workgroupAccount))
       if (mode === 'iamPropagation') add('identityPropagation', gate('identityPropagation', msg('operation.iamWorkgroupIdentityPropagation'),
@@ -975,11 +997,22 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   }
 
   const policyManagement = () => {
-    const policy = resolvedManagementObject('rlsPolicies', 'rlsPolicy')
+    const policy = snapshot.rlsPolicies?.find(candidate => candidate.id === id) ??
+      (target?.type === 'rlsPolicy' ? target : undefined)
     const creating = type === 'CreateRLSPolicy'
     const updating = type === 'UpdateRLSPolicy'
     const attachments = ['AttachRLSPolicy', 'DetachRLSPolicy', 'ListRLSPolicyAttachments'].includes(type)
-    const catalog = object(operation.catalogId) ?? catalogOf(policy) ?? rootCatalog(policy)
+    const catalog = policy ? catalogOf(policy) ?? (!policy.catalogId && !policy.parentId && policy.account ? rootCatalog(policy) : undefined)
+      : operation.catalogId ? object(operation.catalogId) : rootCatalog()
+    if (policy) {
+      const persistedCatalogId = policy.catalogId ?? catalog?.id
+      if (policy.catalogId && catalog && catalog.id !== policy.catalogId
+          || persistedCatalogId && operation.catalogId !== undefined && operation.catalogId !== persistedCatalogId) {
+        return add('policyCatalog', finding('policyCatalog', 'deny', msg('operation.rlsPolicyCatalogMismatch'),
+          source.rls, [policy.id, persistedCatalogId, catalog?.id, operation.catalogId], 'R9', 'inputConflict'))
+      }
+      if (!catalog && operation.catalogId !== undefined) add('policyCatalog', unresolved('policyCatalog', persistedCatalogId))
+    }
     const localAdmin = principal.admin === 'full' && catalog?.account === principal.account &&
       (policy ? !policy.account || policy.account === principal.account : creating || type === 'ListRLSPolicies')
     const adminPolicy = finding('policyAdmin', 'allow', msg('operation.rlsAdminPolicy'), source.rls, [catalog?.id, policy?.id], 'R9')
@@ -987,7 +1020,16 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     add('policyPermission', localAdmin ? adminPolicy : creating ? permission(catalog, 'CREATE_RLS_POLICY') : permission(policy, action))
     add('managementIam', lfIam(type))
     if (attachments) {
-      const table = object(operation.tableId ?? operation.selector?.resourceId)
+      const tableId = operation.tableId ?? operation.selector?.resourceId
+      const table = object(tableId)
+      if (type === 'AttachRLSPolicy' && tableId !== undefined) {
+        if (!table) return add('attachmentTarget', unresolved('attachmentTarget', tableId))
+        const gone = deleted(table)
+        if (table.type !== 'table' || gone) {
+          return add('attachmentTarget', finding('attachmentTarget', 'deny', msg('operation.rlsAttachmentTableRequired'),
+            source.rlsAttachments, [policy?.id, table.id, gone?.id], 'R9'))
+        }
+      }
       const adminAttachment = localAdmin && (table?.account === principal.account || operation.expression ||
         type === 'ListRLSPolicyAttachments' && !operation.tableId && !operation.selector)
       add('attachmentTarget', adminAttachment ? adminPolicy : table ? permission(table, 'ALL', principalId, true) :
@@ -1003,18 +1045,18 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (!creating && !updating) return
     const references = operation.references ?? operation.referenceTableIds ?? operation.proposedResource?.referenceTableIds
     const predicate = operation.predicate ?? operation.proposedResource?.predicate ??
-      (updating ? policy?.predicate ?? snapshot.rlsPolicies?.find(candidate => candidate.id === id)?.predicate : undefined)
+      (updating ? policy?.predicate : undefined)
     const referenceIds = Array.isArray(references) ? references.map(reference =>
       typeof reference === 'string' ? reference : reference?.tableId ?? reference?.id) : []
     const syntax = predicate && validatePredicate(predicate, {
       id: policy?.id,
-      columns: operation.attachmentColumns ?? operation.proposedResource?.attachmentColumns ?? policy?.attachmentColumns ??
-        snapshot.rlsPolicies?.find(candidate => candidate.id === id)?.attachmentColumns
+      columns: updating ? policy?.attachmentColumns :
+        operation.attachmentColumns ?? operation.proposedResource?.attachmentColumns ?? policy?.attachmentColumns
     }, { mode: 'RLS' })
     const tablesUnconfirmed = () => add('referenceTables',
       missing('referenceTables', msg('operation.rlsReferenceBindingsUnconfirmed'), source.rlsReferences, [policy?.id, ...referenceIds]))
-    if (references !== undefined && !Array.isArray(references) || !predicate && !referenceIds.length) return tablesUnconfirmed()
     if (syntax && syntax.status !== 'allow') add('policyPredicate', syntax)
+    if (references !== undefined && !Array.isArray(references) || !predicate && !referenceIds.length) return tablesUnconfirmed()
     if (syntax?.hasSubquery && syntax.status === 'allow') {
       const resolved = syntax.referenceTables.map(parts => {
         const [account, databaseName, tableName] = parts.length === 2 ? [principal.account, ...parts] : parts
@@ -1126,8 +1168,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const result = api.grant(operation)
     const grant = operation.grant ?? operation.proposedGrant ?? operation
     const selector = grant.selector ?? { resourceId: grant.targetId }
-    const expression = selector.expressionId && snapshot.expressions?.find(item => item.id === selector.expressionId)
-    const resourceId = selector.resourceId ?? selector.databaseId ?? selector.catalogId ?? expression?.catalogId
+    const expression = selector.expressionId && savedExpressionRecords(snapshot).get(selector.expressionId)
+    const resourceId = selector.resourceId ?? selector.databaseId ?? selector.catalogId ?? catalogOf(expression)?.id
     const resource = object(resourceId) ?? api.entry(resourceId, principalId)?.resource
     const recipientId = grant.recipientId ?? grant.principalId ?? operation.recipientId
     const recipient = identity(recipientId) ?? snapshot.principals?.find(item => recipientId && item.arn === recipientId) ??

@@ -21,6 +21,25 @@ function decision(status, rule, key, descriptor, records, source, kind = status 
   }
 }
 
+export function catalogIdFor(resource, resources, { includeLinks = false } = {}) {
+  const seen = new Set()
+  const account = resource?.account
+  const region = resource?.region
+  const inScope = candidate => candidate && (account === undefined || candidate.account === account)
+    && (region === undefined || candidate.region === region)
+  const isCatalog = candidate => candidate?.type === 'catalog' || includeLinks && candidate?.type === 'catalogLink'
+  let declaredCatalog
+  while (resource && !seen.has(resource.id)) {
+    if (isCatalog(resource)) return resource.id
+    seen.add(resource.id)
+    const declared = resources.get(resource.catalogId)
+    if (!declaredCatalog && isCatalog(declared) && inScope(declared)) declaredCatalog = declared.id
+    const parent = resources.get(resource.parentId ?? resource.catalogId)
+    resource = inScope(parent) ? parent : undefined
+  }
+  return declaredCatalog
+}
+
 export function deletedGlueObject(snapshot, resource, resources) {
   if (!resource) return undefined
   const visited = new Set()
@@ -48,14 +67,25 @@ export function s3Path(value, { exact = false } = {}) {
 
 export const locationPath = resource => s3Path(resource?.locationUri ?? resource?.location ?? resource?.path ?? resource?.prefix ?? resource?.s3Uri)
 export const coversS3Path = (prefix, path) => Boolean(prefix && path && (path === prefix || path.startsWith(prefix + '/')))
-const registrationPrefix = record => s3Path(record.prefix ?? record.path ?? record.locationUri ?? record.location ?? record.s3Uri)
+
+export function locationPrefix(record) {
+  const fields = ['prefix', 'path', 'locationUri', 'location', 's3Uri'].filter(field => record[field] !== undefined)
+  const prefix = s3Path(fields.length ? record[fields[0]] : record.name)
+  const conflict = fields.slice(1).find(field => s3Path(record[field]) !== prefix)
+  return { prefix: conflict ? undefined : prefix, conflict, fields }
+}
+
+function registrationInScope(location, resource) {
+  return (!resource?.region || !location.region || resource.region === location.region)
+    && (!resource?.account || !location.account || resource.account === location.account
+      || location.ownerRegistered === true && location.bucketAccount === location.account
+        && resource.registrationCatalogId && resource.registrationCatalogId === location.registrationCatalogId)
+}
 
 export function locationsCovering(snapshot, path, resource) {
   return (snapshot.locations ?? [])
-    .filter(location => (!resource?.account || !location.account || resource.account === location.account)
-      && (!resource?.region || !location.region || resource.region === location.region)
-      && coversS3Path(registrationPrefix(location), path))
-    .sort((first, second) => registrationPrefix(second).length - registrationPrefix(first).length)
+    .filter(location => registrationInScope(location, resource) && coversS3Path(locationPrefix(location).prefix, path))
+    .sort((first, second) => locationPrefix(second).prefix.length - locationPrefix(first).prefix.length)
 }
 
 function mode(value) {
@@ -70,22 +100,27 @@ function locationsComplete(snapshot, resource) {
 }
 
 export function registrationFor(snapshot, resource) {
-  const path = locationPath(resource)
+  const path = resource.type === 'location' ? locationPrefix(resource).prefix : locationPath(resource)
   const explicit = resource.locationId
   const linked = explicit && ((snapshot.locations ?? []).find(location => location.id === explicit)
     ?? (snapshot.resources ?? []).find(location => location.type === 'location' && location.id === explicit))
   const candidates = linked ? [] : locationsCovering(snapshot, path, resource)
   const location = linked || candidates[0]
-  const prefix = location && registrationPrefix(location)
-  const duplicate = !linked && candidates[1] && registrationPrefix(candidates[1]) === prefix
+  const { prefix, conflict: conflictingPrefix } = location ? locationPrefix(location) : {}
+  const duplicate = !linked && candidates[1] && locationPrefix(candidates[1]).prefix === prefix
+  const conflictingCandidate = !linked && path && (snapshot.locations ?? []).find(candidate => {
+    if (!registrationInScope(candidate, resource)) return false
+    const facts = locationPrefix(candidate)
+    return facts.conflict && facts.fields.some(field => coversS3Path(s3Path(candidate[field]), path))
+  })
   const modes = [...new Set([mode(resource.registration), mode(location?.mode), mode(location?.registration)].filter(Boolean))]
-  const conflict = !!(duplicate || (linked && ((path && prefix && !coversS3Path(prefix, path))
-    || resource.region && linked.region && resource.region !== linked.region)) || modes.length > 1)
+  const conflict = !!(duplicate || conflictingPrefix || conflictingCandidate || (linked && ((path && prefix && !coversS3Path(prefix, path))
+    || !registrationInScope(linked, resource))) || modes.length > 1)
   const resolved = conflict ? 'unknown' : modes[0] ?? (!location && !explicit && path && locationsComplete(snapshot, resource) ? 'unregistered' : 'unknown')
   const status = resolved === 'unknown' ? 'unknown' : 'allow'
   const descriptor = conflict ? msg('fact.registrationConflict') : msg(registrationCodes[resolved])
   const { evidence } = decision(status, 'R7', 'registration:' + (path ?? ''), descriptor,
-    [resource.id, location?.id ?? explicit, duplicate && candidates[1].id], 'hybrid-access-prerequisites.html', conflict ? 'inputConflict' : undefined)
+    [resource.id, location?.id ?? explicit, duplicate && candidates[1].id, conflictingCandidate?.id], 'hybrid-access-prerequisites.html', conflict ? 'inputConflict' : undefined)
   return { mode: resolved, location: conflict ? undefined : location, path, conflict, evidence }
 }
 

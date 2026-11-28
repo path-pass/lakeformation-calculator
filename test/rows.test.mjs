@@ -320,7 +320,7 @@ test('u106#5 P2-8 every RLS FROM and JOIN must have a resolvable reference', () 
   assert.equal(known.status, 'allow');
   assert.deepEqual(known.referenceTables, [['da', 't'], ['da', 'second'], ['dc', 'third']]);
   assert.equal(known.referencesResolved, true);
-  const quoted = validate('EXISTS (SELECT EXTRACT(YEAR FROM a.day) FROM "da.with.dot"."t" a, db.second)');
+  const quoted = validate('EXISTS (SELECT EXTRACT(YEAR FROM a.day) FROM "da.with.dot"."t" a INNER JOIN db.second b ON a.id = b.id)');
   assert.deepEqual(quoted.referenceTables, [['da.with.dot', 't'], ['db', 'second']]);
   assert.equal(quoted.referencesResolved, true);
   assert.equal(validate('EXISTS (SELECT 1 FROM da.t JOIN unqualified b ON b.id = da.t.id)').status, 'deny');

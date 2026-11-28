@@ -1,7 +1,7 @@
 import { MAX_MATCH_LENGTH, trimSpaces, wildcardMatch } from './matching.mjs';
-import { lookupRequestAttribute } from './request-attributes.mjs';
-import { deletedGlueObject, evaluateShare } from './resource-facts.mjs';
-import { isLfTags, isTagExpression, savedExpression } from './lf-tag-input.mjs';
+import { lookupRequestAttribute, matchRequestAttribute } from './request-attributes.mjs';
+import { catalogIdFor, deletedGlueObject, evaluateShare } from './resource-facts.mjs';
+import { isLfTags, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs';
 import { evidenceId, recordIds } from './evidence.mjs';
 import { msg } from './diagnostics.mjs';
 
@@ -14,9 +14,9 @@ const RLS_LIMITS = LF + 'rls-policies-limitations.html';
 const CROSS_RLS = LF + 'rls-policies-cross-account.html';
 const ATHENA_VIEW = 'https://docs.aws.amazon.com/athena/latest/ug/lf-athena-limitations.html';
 
-function evidence(id, rule, diagnostic, url, kind = 'documented', records = []) {
+function evidence(id, rule, diagnostic, url, kind = 'documented', records = [], ...scope) {
   const ids = recordIds(records);
-  return { id: evidenceId(id, ids, rule, diagnostic.code, diagnostic.params, url, kind),
+  return { id: evidenceId(id, ids, rule, diagnostic.code, diagnostic.params, url, kind, ...scope),
     rule, ...diagnostic, records: ids, sources: [{ url }], kind };
 }
 
@@ -98,7 +98,10 @@ function parsePredicate(text, resource, mode) {
       } else if (scope.query && fromEnd.has(token)) {
         scope.from = false;
         if (['UNION', 'EXCEPT', 'INTERSECT'].includes(token)) unresolved();
-      } else if (scope.query && (token === 'FROM' || token === 'JOIN' || token === ',' && scope.from)) {
+      } else if (scope.query && scope.from &&
+          (token === ',' || token === 'JOIN' && tokens[i - 1]?.toUpperCase() === 'CROSS')) {
+        throw new PredicateIssue(msg('row.unsupportedRlsJoin'));
+      } else if (scope.query && (token === 'FROM' || token === 'JOIN')) {
         if (token === 'FROM') {
           if (scope.source) unresolved();
           scope.from = true;
@@ -668,10 +671,12 @@ function compileTree(node, mode, expected) {
   }
 }
 
-function compilePredicate(text, resource, mode) {
+function compilePredicate(text, resource, mode, recordId) {
   const rule = mode === 'RLS' ? 'R9' : 'R4';
   const url = mode === 'RLS' ? RLS : DCF;
-  const report = (diagnostic, kind, source = url) => evidence('predicate', rule, diagnostic, source, kind, [resource.id]);
+  const records = [resource.id, recordId];
+  const report = (diagnostic, kind, source = url, options = {}) => evidence('predicate', rule, diagnostic, source, kind,
+    records, text, options.principalId, options.sampleIndex, options.column);
   let parsed;
   try {
     if (typeof text !== 'string' || !text.trim()) throw new PredicateIssue(msg('row.predicateMissing'), 'missingEvidence');
@@ -712,15 +717,15 @@ function compilePredicate(text, resource, mode) {
           bits = MAYBE;
         }
         const status = bits === TRUE ? 'allow' : bits & TRUE ? 'unknown' : 'deny';
-        const issueEvidence = state.issues.map(issue => report(issue.diagnostic, issue.kind));
+        const issueEvidence = state.issues.map(issue => report(issue.diagnostic, issue.kind, issue.source, options));
         const observed = options.observed;
         if (status === 'unknown' && state.issues.length && state.issues.every(issue => issue.kind === 'unmodeled') &&
             observed?.id && ['allow', 'deny'].includes(observed.status)) {
           return decision(observed.status, [...issueEvidence, evidence('sample:observed', rule, msg('row.sampleObserved'),
-            url, 'observed', [resource.id, observed.id])]);
+            url, 'observed', [...records, observed.id], text, options.principalId, options.sampleIndex, options.column)]);
         }
         const sampleCode = status === 'allow' ? 'row.sampleAllowed' : status === 'deny' ? 'row.sampleDenied' : 'row.sampleUnknown';
-        return decision(status, uniqueEvidence([report(msg(sampleCode)), ...issueEvidence]));
+        return decision(status, uniqueEvidence([report(msg(sampleCode), undefined, url, options), ...issueEvidence]));
       },
     };
   } catch (error) {
@@ -765,8 +770,8 @@ function ranges(operator, parts) {
   };
 }
 
-function predicateRange(text, resource, mode, extra) {
-  const compiled = compilePredicate(text, resource, mode);
+function predicateRange(text, resource, mode, extra, recordId) {
+  const compiled = compilePredicate(text, resource, mode, recordId);
   return {
     text,
     evidence: [...extra, ...compiled.evidence],
@@ -795,7 +800,7 @@ function tagMatch(expression, tags, normalize = value => value, wildcard = false
   });
 }
 
-function attachmentScope(attachment, principal, entry, snapshot, context) {
+function attachmentScope(attachment, principal, entry, snapshot, context, expressions) {
   const resource = entry.resource;
   const owner = attachment.account;
   const scope = attachment.scope;
@@ -820,9 +825,9 @@ function attachmentScope(attachment, principal, entry, snapshot, context) {
   else if (selector?.type === 'allTables') {
     checks.push(selector.databaseId ? selector.databaseId === resource.parentId ? 'allow' : 'deny' : 'unknown');
   } else if (selector?.type === 'tagPolicy') {
-    if ((selector.catalogId && selector.catalogId !== resource.catalogId) || (selector.resourceType && selector.resourceType !== 'table')) return 'deny';
-    const saved = snapshot.expressions?.find(expression => expression.id === selector.expressionId)
-      ?? snapshot.resources?.find(item => item.type === 'lfTagExpression' && item.id === selector.expressionId);
+    const saved = expressions.get(selector.expressionId);
+    const catalogId = selector.catalogId ?? saved?.catalogId;
+    if (catalogId && catalogId !== resource.catalogId || selector.resourceType && selector.resourceType !== 'table') return 'deny';
     const expression = selector.expression ?? savedExpression(saved);
     const tags = entry.tags ?? resource.tags;
     if (!isTagExpression(expression) || !isLfTags(tags)) checks.push('unknown');
@@ -838,12 +843,8 @@ function attachmentScope(attachment, principal, entry, snapshot, context) {
       record.principalId === principal.id && record.resourceId === resource.id && record.id) : [];
     if (observed.length > 1) checks.push('unknown');
     else if (['allow', 'deny'].includes(observed[0]?.status)) checks.push(observed[0].status);
-    else if (condition.tags) {
-      const values = Object.fromEntries(Object.keys(condition.tags).map(key => {
-        const attribute = lookupRequestAttribute(principal, context, key);
-        return [key, attribute.status === 'absent' ? null : attribute.value];
-      }));
-      checks.push(...tagMatch(condition.tags, values));
+    else if (condition.tags && Object.keys(condition.tags).length) {
+      checks.push(...Object.entries(condition.tags).map(([key, candidates]) => matchRequestAttribute(principal, context, key, candidates)));
     } else checks.push('unknown');
   }
   if (attachment.shareId) {
@@ -858,7 +859,7 @@ function attachmentScope(attachment, principal, entry, snapshot, context) {
 
 export function validateAttachmentColumns(policy, resource, { lateBound = false } = {}) {
   if (!Array.isArray(policy?.attachmentColumns) || !Array.isArray(resource?.columns)) {
-    return { status: 'unknown', ...msg('row.attachmentSchemaMissing') };
+    return { status: 'unknown', kind: 'missingEvidence', ...msg('row.attachmentSchemaMissing') };
   }
   for (const item of policy.attachmentColumns) {
     if (!item || typeof item.name !== 'string' || item.name.length > MAX_MATCH_LENGTH) {
@@ -912,20 +913,20 @@ function attachedPolicy(snapshot, resource, attachment) {
   }
   const schema = validateAttachmentColumns(policy, resource, { lateBound: attachment.selector?.type !== 'named' });
   if (schema.status !== 'allow') {
-    return knownRange(schema.status, [note(msg(schema.code, schema.params))], schema.status === 'unknown' ? policy.predicate : undefined);
+    return knownRange(schema.status, [note(msg(schema.code, schema.params), schema.kind)], schema.status === 'unknown' ? policy.predicate : undefined);
   }
   const active = evidence('rls:active', 'R9', msg('row.attachmentActive', { attachment: attachment.id }), RLS_ABOUT, 'documented', records);
-  return predicateRange(policy.predicate, resource, 'RLS', [active]);
+  return predicateRange(policy.predicate, resource, 'RLS', [active], policy.id);
 }
 
-function applicableRls(snapshot, principal, entry, context) {
+function applicableRls(snapshot, principal, entry, context, expressions) {
   const resource = entry.resource;
   if (resource.type !== 'table') return { status: 'absent' };
   const crossAccount = resource.account !== principal.account;
   const groups = { local: [], producer: [], consumer: [], direct: [] };
   const possible = { local: [], producer: [], consumer: [], direct: [] };
   for (const attachment of snapshot.rlsAttachments ?? []) {
-    const status = attachmentScope(attachment, principal, entry, snapshot, context);
+    const status = attachmentScope(attachment, principal, entry, snapshot, context, expressions);
     if (status === 'deny') continue;
     const route = !crossAccount ? 'local' : attachment.account === principal.account ? 'consumer'
       : attachment.scope?.type === 'principal' ? 'direct' : 'producer';
@@ -992,18 +993,22 @@ function viewRange(resource) {
   return knownRange(resource.viewRangeKnown === true ? 'allow' : 'unknown', [note]);
 }
 
-export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = false } = {}) {
+export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = false, expressions } = {}) {
   const resource = entry.resource;
   const context = query.context ?? {};
   const crossAccount = principal.account !== resource.account;
   const select = entry.select ?? [];
   const bypass = !crossAccount && select.some(path => path.super && path.status === 'allow' && !path.predicates?.length);
-  const rls = bypass ? { status: 'absent' } : applicableRls(snapshot, principal, entry, context);
+  const catalogId = Object.hasOwn(entry, 'catalogId') ? entry.catalogId
+    : catalogIdFor(resource, new Map((snapshot.resources ?? []).map(item => [item.id, item])));
+  const rlsEntry = catalogId === resource.catalogId ? entry : { ...entry, resource: { ...resource, catalogId } };
+  const rls = bypass ? { status: 'absent' } : applicableRls(snapshot, principal, rlsEntry, context, expressions ?? savedExpressionRecords(snapshot));
   const view = viewRange(resource);
   const missing = typeof entry.missing === 'string' ? decision(entry.missing) : entry.missing ?? decision('unknown');
   const prepared = select.map(path => {
     const predicates = ignoreDcf ? [] : path.predicates ?? [];
-    const base = predicates.length ? ranges('AND', predicates.map(text => predicateRange(text, resource, 'DCF', path.evidence ?? [])))
+    const base = predicates.length ? ranges('AND', predicates.map((text, index) =>
+      predicateRange(text, resource, 'DCF', path.evidence ?? [], path.predicateSources?.[index])))
       : knownRange('allow', path.evidence);
     let effective = base;
     if (rls.range) {
@@ -1028,7 +1033,7 @@ export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = 
   const samples = (valueAt(snapshot.samples, resource.id) ?? []).map((row, index) => ({
     index,
     cells: Object.fromEntries(definitions.map(([name, , range]) => [
-      name, range.evaluate(row, { ...context, principal, principalId: principal.id, sampleIndex: index }),
+      name, range.evaluate(row, { ...context, principal, principalId: principal.id, sampleIndex: index, column: name }),
     ])),
   }));
   return {

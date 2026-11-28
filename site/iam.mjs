@@ -189,7 +189,7 @@ export function evaluateIam(snapshot, request) {
     ...(fullyCollected ? [] : [undefined]),
   ]);
   const scpGate = scp === undefined || scpApplies === false ? true
-    : scpApplies === true && scp.complete && scpLevels.length ? and(scpLevels.map(allows)) : undefined;
+    : scpApplies === true && scp.complete && scpLevels.length ? and(scpLevels.map(level => allows(level))) : undefined;
   if (scpGate === false) return decision('deny', msg('iam.scpMissingAllow'), ids);
   const rcpGate = rcp === undefined || rcp.applies === false || (rcp.applies === true && rcp.complete) ? true : undefined;
   if (!resourceAccount && /^arn:[^:]+:s3:::[^/]/.test(request.resource)) {

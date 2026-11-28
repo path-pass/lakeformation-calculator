@@ -5,6 +5,7 @@ import { evaluateIam, resourceArn } from './iam.mjs';
 import { simulationBudgetError, simulationWork } from './work-budget.mjs';
 import { evidenceId, recordIds } from './evidence.mjs';
 import { DiagnosticError, msg } from './diagnostics.mjs';
+import { savedExpressionRecords } from './lf-tag-input.mjs';
 
 function jsonResult(value, copied = new WeakMap()) {
   if (value === null || typeof value !== 'object') return value;
@@ -25,6 +26,7 @@ export function simulate(snapshot, query) {
   const work = simulationWork(snapshot);
   const grants = new Map();
   const rows = new Map();
+  const expressions = savedExpressionRecords(snapshot);
 
   function entries(principalId) {
     if (!grants.has(principalId)) {
@@ -57,8 +59,8 @@ export function simulate(snapshot, query) {
       const item = entry(id, principalId);
       if (!item) return { columns: {}, samples: [], evidence: [] };
       const identity = principals.find(candidate => candidate.id === principalId);
-      if (internalOptions) return buildRows(snapshot, identity, item, query, internalOptions);
-      if (!rows.has(item)) rows.set(item, buildRows(snapshot, identity, item, query));
+      if (internalOptions) return buildRows(snapshot, identity, item, query, { ...internalOptions, expressions });
+      if (!rows.has(item)) rows.set(item, buildRows(snapshot, identity, item, query, { expressions }));
       return rows.get(item);
     },
     iam(request) {

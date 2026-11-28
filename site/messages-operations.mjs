@@ -1,4 +1,9 @@
 export default {
+  'operation.glueGetTableTypeMismatch': [
+    "GetTable 需要表、视图或指向表或视图的链接。",
+    "GetTable requires a table, a view, or a link to one of those objects.",
+    "GetTable には、テーブル、ビュー、またはそれらへのリンクが必要です。",
+  ],
   'operation.requestObjectMissing': [
     "未采集该请求实际使用的对象。",
     "The object used by this request is missing from the snapshot.",
@@ -324,6 +329,11 @@ export default {
     "The specified default Catalog differs from the Catalog used by the Athena query.",
     "指定されたデフォルト Catalog が Athena クエリで実際に使用する Catalog と一致しません。",
   ],
+  'operation.athenaWorkgroupRegionMismatch': [
+    "工作组 ARN 的区域 {workgroupRegion} 与 Athena 查询区域 {region} 不一致。",
+    "The workgroup ARN Region {workgroupRegion} differs from the Athena query Region {region}.",
+    "ワークグループ ARN のリージョン {workgroupRegion} が Athena クエリのリージョン {region} と一致しません。",
+  ],
   'operation.athenaDefaultCatalogScope': [
     "指定的默认 Catalog 不属于该 Athena 请求的账号和区域。",
     "The specified default Catalog is outside the account and Region of this Athena request.",
@@ -518,6 +528,16 @@ export default {
     "全权数据湖管理员可管理本账号的 RLS 策略和附件。",
     "Full data lake administrators can manage RLS policies and attachments in their account.",
     "全権限を持つデータレイク管理者は、自分のアカウントの RLS ポリシーと関連付けを管理できます。",
+  ],
+  'operation.rlsPolicyCatalogMismatch': [
+    "RLS 策略所属的 Catalog 与记录或请求中的 Catalog 不一致。",
+    "The RLS policy's Catalog conflicts with the record or request.",
+    "RLS ポリシーの Catalog が、レコードまたはリクエストの Catalog と一致しません。",
+  ],
+  'operation.rlsAttachmentTableRequired': [
+    "直接挂载 RLS 策略要求基表及其祖先均未删除。",
+    "Attaching an RLS policy directly requires a live base table with live ancestors.",
+    "RLS ポリシーを直接アタッチするには、ベーステーブルとすべての上位オブジェクトが存続している必要があります。",
   ],
   'operation.rlsAttachmentSchemaMatches': [
     "策略声明的列与目标表 schema 匹配。",

@@ -1,8 +1,8 @@
 import { demoQuery, demoSnapshot } from './demo.mjs';
-import { maxSnapshotBytes, parseSnapshot, validateSnapshot } from './snapshot.mjs';
-import { simulate } from './simulator.mjs';
+import { maxSnapshotBytes } from './snapshot.mjs';
+import { requestWork } from './browser-work.mjs';
 import { recordIds } from './evidence.mjs';
-import { DiagnosticError, isDiagnostic, msg } from './diagnostics.mjs';
+import { DiagnosticError, isDiagnostic, msg, parseJson } from './diagnostics.mjs';
 import { chooseLanguage, formatMessage, languages, messages } from './i18n.mjs';
 
 const $ = id => document.getElementById(id);
@@ -27,7 +27,7 @@ const textMessages = new WeakMap();
 let locale = chooseLanguage(navigator.languages?.length ? navigator.languages : [navigator.language], storedLanguage());
 let snapshot = structuredClone(demoSnapshot);
 let result;
-let importVersion = 0;
+let activeWork;
 
 function storedLanguage() {
   try {
@@ -101,11 +101,16 @@ function notice(message, error = false) {
   $('status').classList.toggle('error', error);
 }
 
-function parseJson(text) {
+async function withWork(task, onError = error => notice(diagnosticsFor(error), true)) {
+  activeWork?.abort();
+  const controller = new AbortController();
+  activeWork = controller;
   try {
-    return JSON.parse(text);
-  } catch {
-    throw new DiagnosticError(msg('input.jsonSyntax'));
+    await task(controller.signal);
+  } catch (error) {
+    if (!controller.signal.aborted) onError(error);
+  } finally {
+    if (activeWork === controller) activeWork = undefined;
   }
 }
 
@@ -178,28 +183,21 @@ function snapshotEditor(label, keys, index) {
   labelNode.htmlFor = collections.id;
   const apply = el('button', msg('ui.applyGroup'));
   apply.type = 'button';
-  apply.addEventListener('click', () => {
-    try {
-      if (new Blob([collections.value]).size > maxSnapshotBytes()) throw new DiagnosticError(msg('ui.error.groupSize'));
-      const patch = parseJson(collections.value);
-      if (!patch || Array.isArray(patch) || typeof patch !== 'object' || Object.keys(patch).some(key => !keys.includes(key))) {
-        throw new DiagnosticError(msg('ui.error.groupKeys', { keys: keys.join(', ') }));
-      }
-      const next = { ...snapshot, ...patch };
-      const errors = validateSnapshot(next);
-      if (errors.length) throw new DiagnosticError(errors);
-      if (new Blob([JSON.stringify(next)]).size > maxSnapshotBytes()) throw new DiagnosticError(msg('input.snapshotSize'));
-      applySnapshot(next, msg('ui.editedSnapshot'), false);
+  function applyGroup(addition) {
+    return withWork(async signal => {
+      const text = collections.value;
+      if (new Blob([text]).size > maxSnapshotBytes()) throw new DiagnosticError(msg('ui.error.groupSize'));
+      const next = await requestWork('group', { snapshot, keys, text, addition }, signal);
+      if (!await applySnapshot(next, msg('ui.editedSnapshot'), signal, { rebuild: false, canApply: () => collections.value === text })) return;
       refresh();
       const count = keys.reduce((n, key) => n + (Array.isArray(snapshot[key]) ? snapshot[key].length : 0), 0);
-      if (panel.querySelector('small')) panel.querySelector('small').remove();
+      panel.querySelector('small')?.remove();
       if (count) panel.firstElementChild.append(el('small', messageCount(count, 'ui.recordCountOne', 'ui.recordsCount')));
-    } catch (error) {
-      notice(diagnosticsFor(error), true);
-    }
-  });
+    });
+  }
+  apply.addEventListener('click', () => applyGroup());
   if (['resources', 'principals', 'grants', 'expressions'].includes(keys[0])) {
-    panel.append(quickForm(keys[0], collections, apply));
+    panel.append(quickForm(keys[0], applyGroup));
   }
   panel.append(labelNode, collections, apply);
   return panel;
@@ -218,7 +216,7 @@ const commonFields = {
   expressions: [['id', msg('ui.expressionId')], ['account', msg('ui.account')], ['region', msg('ui.region')], ['tag', msg('ui.tagKey')], ['values', msg('ui.tagValuesList')]],
 };
 
-function quickForm(collection, editor, apply) {
+function quickForm(collection, applyGroup) {
   const form = el('form');
   form.noValidate = true;
   form.className = 'quick-fields';
@@ -233,8 +231,6 @@ function quickForm(collection, editor, apply) {
   form.addEventListener('submit', event => {
     event.preventDefault();
     try {
-      if (new Blob([editor.value]).size > maxSnapshotBytes()) throw new DiagnosticError(msg('ui.error.groupSize'));
-      const patch = parseJson(editor.value);
       const fields = Object.fromEntries([...new FormData(form)]
         .map(([key, value]) => [key, value.trim()]).filter(([, value]) => value));
       const missing = commonFields[collection].find(([key, , , required = true]) => required && !fields[key]);
@@ -253,10 +249,9 @@ function quickForm(collection, editor, apply) {
       } else if (collection === 'expressions') {
         record = { id: fields.id, account: fields.account, region: fields.region, expression: { [fields.tag]: split(fields.values ?? '') } };
       }
-      patch[collection] = [...(patch[collection] ?? []), record];
-      editor.value = JSON.stringify(patch, null, 2);
-      apply.click();
+      applyGroup({ collection, record });
     } catch (error) {
+      activeWork?.abort();
       notice(diagnosticsFor(error), true);
     }
   });
@@ -280,7 +275,8 @@ function refreshTargets() {
   ]);
 }
 
-function applySnapshot(next, label, rebuild = true, initialQuery) {
+async function applySnapshot(next, label, signal, { rebuild = true, initialQuery, canApply = () => true } = {}) {
+  if (signal.aborted || !canApply()) return false;
   const query = initialQuery ?? readQuery();
   const principals = next.principals.map(item => [item.id, `${item.name ?? item.id} · ${item.account}`, declaredLanguage(item)]);
   const regions = [...new Set(next.resources.map(item => item.region))].sort();
@@ -299,19 +295,25 @@ function applySnapshot(next, label, rebuild = true, initialQuery) {
       delete updatedQuery.operation.executionPrincipalId;
     }
   }
-  const nextResult = principalId ? simulate(next, updatedQuery) : undefined;
-  snapshot = next;
-  setText($('snapshot-label'), label);
-  if (clearEvidence) clearRequestEvidence();
-  if (rebuild) {
-    $('editors').replaceChildren(...groups.map(([name, keys], index) => snapshotEditor(msg(name), keys, index)));
+  function commitSnapshot() {
+    snapshot = next;
+    setText($('snapshot-label'), label);
+    if (clearEvidence) clearRequestEvidence();
+    if (rebuild) {
+      $('editors').replaceChildren(...groups.map(([name, keys], index) => snapshotEditor(msg(name), keys, index)));
+    }
+    options($('principal'), principals, principalId);
+    options($('execution-principal'), [['', msg('ui.roleInParameters')], ...principals]);
+    options($('region'), [['', msg('ui.allRegions')], ...regions.map(region => [region, region])], region ?? '');
+    refreshTargets();
+    if (initialQuery) $('target').value = initialQuery.operation?.targetId ?? '';
   }
-  options($('principal'), principals, principalId);
-  options($('execution-principal'), [['', msg('ui.roleInParameters')], ...principals]);
-  options($('region'), [['', msg('ui.allRegions')], ...regions.map(region => [region, region])], region ?? '');
-  refreshTargets();
+  if (initialQuery) commitSnapshot();
+  const nextResult = principalId ? await requestWork('simulate', { snapshot: next, query: updatedQuery }, signal) : undefined;
+  if (signal.aborted || !canApply()) return false;
+  if (!initialQuery) commitSnapshot();
   showResult(nextResult);
-  importVersion++;
+  return true;
 }
 
 function clearRequestEvidence() {
@@ -350,11 +352,11 @@ function readQuery() {
 }
 
 function run() {
-  try {
-    showResult(snapshot.principals.length ? simulate(snapshot, readQuery()) : undefined);
-  } catch (error) {
-    notice(diagnosticsFor(error), true);
-  }
+  return withWork(async signal => {
+    const next = snapshot.principals.length
+      ? await requestWork('simulate', { snapshot, query: readQuery() }, signal) : undefined;
+    if (!signal.aborted) showResult(next);
+  });
 }
 
 function showResult(nextResult) {
@@ -376,20 +378,48 @@ function details(label, ...content) {
   return el('details', el('summary', label), ...content);
 }
 
-function evidence(items) {
+function detailBudget() {
+  let remaining = 300;
+  return {
+    truncated: false,
+    take(count) {
+      if (count > remaining) {
+        this.truncated = true;
+        return false;
+      }
+      remaining -= count;
+      return true;
+    },
+    rows(items, max = 50) {
+      const shown = [];
+      for (const item of items) {
+        if (shown.length === max || !this.take(1)) {
+          this.truncated = true;
+          break;
+        }
+        shown.push(item);
+      }
+      return shown;
+    },
+  };
+}
+
+function evidence(items, budget) {
   if (!Array.isArray(items) || !items.length) return undefined;
   const list = el('ul');
   list.className = 'evidence';
-  for (const item of items) {
+  for (const item of budget ? budget.rows(items) : items) {
     if (!item || typeof item !== 'object') {
       list.append(el('li', String(item)));
       continue;
     }
     const id = typeof item.id === 'string' ? item.id : '';
     const message = isDiagnostic(item) ? item : id;
-    const row = el('li', message, el('br'), el('small',
-      recordIds([id, ...(Array.isArray(item.records) ? item.records : [])]).join(' · ')));
-    for (const source of item.sources ?? []) {
+    const records = Array.isArray(item.records) ? item.records : [];
+    const ids = budget ? budget.rows(records) : records;
+    const row = el('li', message, el('br'), el('small', recordIds([id, ...ids]).join(' · ')));
+    const sources = item.sources ?? [];
+    for (const source of budget ? budget.rows(sources) : sources) {
       if (source.quote) {
         const quote = el('blockquote', source.quote);
         quote.lang = 'en';
@@ -431,43 +461,55 @@ function table(headers, rows) {
   return scroll;
 }
 
-function rowScope(rows, resourceId) {
+function rowScope(rows, resourceId, budget) {
   if (!rows) return undefined;
-  const columns = Object.entries(rows.columns ?? {});
+  const columns = budget.rows(entries(rows.columns), 30);
+  const samples = [];
+  for (const sample of budget.rows(rows.samples ?? [], 20)) {
+    if (!budget.take(columns.length)) break;
+    const input = snapshot.samples?.[resourceId]?.[sample.index] ?? {};
+    samples.push([
+      String(sample.index + 1),
+      ...columns.map(([name]) => {
+        const value = sample.cells[name];
+        return el('div', badge(value?.status), el('div', el('code', Object.hasOwn(input, name) ? JSON.stringify(input[name]) : msg('ui.notCollected'))),
+          value?.evidence?.length ? details(msg('ui.evidence'), evidence(value.evidence, budget)) : undefined);
+      }),
+    ]);
+  }
   const shown = columns.map(([name, value]) => [
     el('code', name),
     badge(value.status),
     value.predicate === undefined ? '—' : el('code', String(value.predicate)),
-    details(msg('ui.evidence'), evidence(value.evidence)),
-  ]);
-  const samples = (rows.samples ?? []).map(sample => [
-    String(sample.index + 1),
-    ...columns.map(([name]) => {
-      const value = sample.cells[name];
-      const input = snapshot.samples?.[resourceId]?.[sample.index] ?? {};
-      return el('div', badge(value?.status), el('div', el('code', Object.hasOwn(input, name) ? JSON.stringify(input[name]) : msg('ui.notCollected'))),
-        value?.evidence?.length ? details(msg('ui.evidence'), evidence(value.evidence)) : undefined);
-    }),
+    details(msg('ui.evidence'), evidence(value.evidence, budget)),
   ]);
   return section(msg('ui.cellScope'), shown.length ? table([msg('ui.column'), 'SELECT', msg('ui.rowCondition'), msg('ui.evidence')], shown) : el('p', msg('ui.noColumns')),
-    evidence(rows.evidence),
+    evidence(rows.evidence, budget),
     samples.length ? details(msg('ui.syntheticPreview'), table([msg('ui.sample'), ...columns.map(([name]) => name)], samples)) : undefined);
 }
 
-function tagScope(item) {
-  const assignments = [
-    ...Object.entries(item.lfTags ?? {}).map(([key, assignment]) => [msg('ui.resource'), key, assignment]),
-    ...Object.entries(item.columnLfTags ?? {}).flatMap(([column, tags]) =>
-      Object.entries(tags).map(([key, assignment]) => [column, key, assignment])),
-  ];
+function* entries(object) {
+  for (const key in object) {
+    if (Object.hasOwn(object, key)) yield [key, object[key]];
+  }
+}
+
+function tagScope(item, budget) {
+  function* allAssignments() {
+    for (const [key, assignment] of entries(item.lfTags)) yield [msg('ui.resource'), key, assignment];
+    for (const [column, tags] of entries(item.columnLfTags)) {
+      for (const [key, assignment] of entries(tags)) yield [column, key, assignment];
+    }
+  }
+  const assignments = budget.rows(allAssignments());
   if (!assignments.length) return undefined;
   return details(msg('ui.effectiveTags'), table([msg('ui.scope'), msg('ui.tagKey'), msg('ui.effectiveValue'), msg('ui.assignmentSource')],
     assignments.map(([scope, key, { values, resourceId, column }]) =>
       [scope, key, values.join(', '), el('code', column ? resourceId + '#' + column : resourceId)])));
 }
 
-function grantScopes(scopes) {
-  return (scopes ?? []).map(scope => {
+function grantScopes(scopes, budget) {
+  return budget.rows(scopes ?? []).map(scope => {
     const recipient = scope.recipientScope;
     const recipientLabel = recipient.type === 'sameAccount'
       ? msg('ui.sameAccountRecipient', { account: recipient.account }) : msg('ui.eligibleRecipient', { account: recipient.account });
@@ -475,8 +517,8 @@ function grantScopes(scopes) {
     return el('details', label,
       scope.columns?.length ? el('p', msg('ui.columnsValue', { columns: scope.columns.join(', ') })) : undefined,
       scope.predicates?.length ? el('p', msg('ui.predicatesValue', { predicates: scope.predicates.join(' AND ') })) : undefined,
-      ...scope.iamPrerequisites.map(check => el('p', check.action, check.when === 'externalRam' ? msg('ui.externalRam') : ' ', badge(check.status))),
-      evidence(scope.evidence));
+      ...budget.rows(scope.iamPrerequisites).map(check => el('p', check.action, check.when === 'externalRam' ? msg('ui.externalRam') : ' ', badge(check.status))),
+      evidence(scope.evidence, budget));
   });
 }
 
@@ -490,14 +532,16 @@ function renderResource(item, filteredPermissions) {
   function expand() {
     if (!result.open) return;
     result.removeEventListener('toggle', expand);
-    const permissions = filteredPermissions.map(([name, permission]) => {
+    const budget = detailBudget();
+    const tags = tagScope(item, budget);
+    const permissions = budget.rows(filteredPermissions).map(([name, permission]) => {
       const summary = el('summary', name, ' ', badge(permission.status));
       const option = permission.grantable;
-      return el('details', summary, evidence(permission.evidence),
+      return el('details', summary, evidence(permission.evidence, budget),
         option ? el('p', msg('ui.grantable'), ' ', badge(option.status)) : undefined,
-        evidence(option?.evidence),
+        evidence(option?.evidence, budget),
         option?.columns?.length ? el('p', msg('ui.grantableColumns', { columns: option.columns.join(', ') })) : undefined,
-        ...grantScopes(option?.scopes));
+        ...grantScopes(option?.scopes, budget));
     });
     const metadata = item.metadata ?? {};
     const metadataBlock = section(msg('ui.metadata'),
@@ -505,11 +549,14 @@ function renderResource(item, filteredPermissions) {
       metadata.columns?.length ? el('p', msg('ui.visibleColumns', { columns: metadata.columns.map(column => column.name ?? column).join(', ') })) : undefined,
       Object.keys(metadata.parameters ?? {}).length ? details(msg('ui.properties'), el('pre', JSON.stringify(metadata.parameters, null, 2))) : undefined,
       item.hybrid ? el('p', msg('ui.hybridPaths', { metadata: pathLabel(item.hybrid.metadata), storage: pathLabel(item.hybrid.storage) })) : undefined,
-      evidence(metadata.evidence), evidence(item.hybrid?.evidence), tagScope(item));
-    const empty = el('div', el('p', msg('ui.otherGrants'), ' ', badge(item.missing?.status)), evidence(item.missing?.evidence));
+      evidence(metadata.evidence, budget), evidence(item.hybrid?.evidence, budget), tags);
+    const permissionsBlock = section(msg('ui.lfPermissions'),
+      permissions.length ? el('div', ...permissions) : el('div', el('p', msg('ui.otherGrants'), ' ', badge(item.missing?.status)), evidence(item.missing?.evidence, budget)),
+      evidence(item.evidence, budget));
+    const rows = rowScope(item.rows, resource.id, budget);
     result.append(el('div',
-      section(msg('ui.lfPermissions'), permissions.length ? el('div', ...permissions) : empty, evidence(item.evidence)),
-      metadataBlock, rowScope(item.rows, resource.id)));
+      budget.truncated ? el('p', msg('ui.detailTruncated')) : undefined,
+      permissionsBlock, metadataBlock, rows));
   }
   result.addEventListener('toggle', expand);
   return result;
@@ -600,6 +647,7 @@ $('request').addEventListener('submit', event => {
   event.preventDefault();
   run();
 });
+$('request').addEventListener('input', () => activeWork?.abort());
 $('operation').addEventListener('change', () => {
   $('request-json').value = JSON.stringify({ operation: $('operation').value === 'custom' ? { type: '' } : {}, context: {} }, null, 2);
   refreshTargets();
@@ -638,18 +686,15 @@ $('copy-reasons').addEventListener('click', async () => {
   }
 });
 $('import-file').addEventListener('click', () => $('snapshot-file').click());
-$('snapshot-file').addEventListener('change', async event => {
+$('snapshot-file').addEventListener('change', event => {
   const file = event.target.files[0];
   event.target.value = '';
   if (!file) return;
-  const version = ++importVersion;
-  try {
+  withWork(async signal => {
     if (file.size > maxSnapshotBytes()) throw new DiagnosticError(msg('input.snapshotSize'));
-    const next = parseSnapshot(await file.text());
-    if (version === importVersion) applySnapshot(next, file.name);
-  } catch (error) {
-    if (version === importVersion) notice(diagnosticsFor(error), true);
-  }
+    const next = await requestWork('parse', { file }, signal);
+    await applySnapshot(next, file.name, signal);
+  });
 });
 $('edit-json').addEventListener('click', () => {
   $('snapshot-json').value = JSON.stringify(snapshot, null, 2);
@@ -658,15 +703,23 @@ $('edit-json').addEventListener('click', () => {
   $('snapshot-json').focus();
 });
 $('close-json').addEventListener('click', () => $('json-dialog').close());
+let editorWork;
+function stopEditorWork() {
+  if (!$('json-dialog').open) editorWork?.abort();
+}
+$('json-dialog').addEventListener('close', stopEditorWork);
+$('snapshot-json').addEventListener('input', () => editorWork?.abort());
 $('json-form').addEventListener('submit', event => {
   event.preventDefault();
-  try {
-    const next = parseSnapshot($('snapshot-json').value);
-    applySnapshot(next, msg('ui.editedSnapshot'));
-    $('json-dialog').close();
-  } catch (error) {
-    setText($('json-error'), diagnosticsFor(error));
-  }
+  $('json-error').textContent = '';
+  const canApply = () => $('json-dialog').open;
+  withWork(async signal => {
+    const text = $('snapshot-json').value;
+    if (new Blob([text]).size > maxSnapshotBytes()) throw new DiagnosticError(msg('input.snapshotSize'));
+    const next = await requestWork('parse', { text }, signal);
+    if (await applySnapshot(next, msg('ui.editedSnapshot'), signal, { canApply })) $('json-dialog').close();
+  }, error => { if (canApply()) setText($('json-error'), diagnosticsFor(error)); });
+  editorWork = activeWork;
 });
 options($('language'), languages.map(({ code, label }) => [code, label, code]), locale);
 $('language').addEventListener('change', () => applyLanguage($('language').value, true));
@@ -676,5 +729,4 @@ $('operation').value = demoQuery.operation.type;
 $('query-columns').value = demoQuery.operation.columns.join(', ');
 const { type, targetId, columns, ...advanced } = demoQuery.operation;
 $('request-json').value = JSON.stringify({ operation: advanced, context: {} }, null, 2);
-applySnapshot(snapshot, msg('ui.demoSnapshot'), true, demoQuery);
-$('target').value = targetId;
+withWork(signal => applySnapshot(snapshot, msg('ui.demoSnapshot'), signal, { initialQuery: demoQuery }));

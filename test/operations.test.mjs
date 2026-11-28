@@ -484,7 +484,7 @@ test('T16 a cross-account grant requires request RAM readiness for recipient ARN
     { type: 'named', resourceId: 't' },
     { type: 'tagPolicy', resourceType: 'table', expressionId: 'expression' }
   ]
-  for (const selector of selectors) {
+  function check(selector) {
     const operation = {
       type: 'GrantPermissions', producerVersion: 4, consumerVersion: 4, ramReady: false,
       grant: { principalId: recipient.arn, selector, permissions: ['SELECT'] }
@@ -497,6 +497,10 @@ test('T16 a cross-account grant requires request RAM readiness for recipient ARN
       principalId: 'p', region, operation: { ...operation, ramReady: true }
     }).operation.status, 'allow')
   }
+  selectors.forEach(check)
+  const [definition] = snapshot.expressions.splice(0)
+  snapshot.resources.push(resource(definition.id, 'lfTagExpression', 'c', definition))
+  check(selectors[1])
 })
 
 test('#5 P2-3 T27 Athena cannot substitute a different authorized database for default', () => {
@@ -536,14 +540,14 @@ test('#5 P2-4 T33 Glue checks the requested database and Catalog before using ta
   }
 })
 
-function crossAccountAthena() {
-  const producer = resource('producer', 'catalog', undefined, { account: '111122223333' })
+function crossAccountAthena(sourceRegion = region) {
+  const producer = resource('producer', 'catalog', undefined, { account: '111122223333', region: sourceRegion })
   const consumer = { ...catalog, account: '222233334444' }
   const caller = { ...principal, account: consumer.account }
-  const db = { ...database, account: producer.account, parentId: producer.id }
-  const base = { ...table, account: producer.account, parentId: db.id }
+  const db = { ...database, account: producer.account, region: sourceRegion, parentId: producer.id }
+  const base = { ...table, account: producer.account, region: sourceRegion, parentId: db.id }
   const view = resource('v', 'view', db.id, {
-    columns, account: producer.account, viewType: 'athena', viewRangeKnown: true,
+    columns, account: producer.account, region: sourceRegion, viewType: 'athena', viewRangeKnown: true,
     baseTables: [{ tableId: base.id, columns: ['id'], linkId: 'base-link' }]
   })
   const localDb = resource('consumer-db', 'database', consumer.id, { account: consumer.account })
@@ -558,7 +562,7 @@ function crossAccountAthena() {
     id, principalId: caller.id, selector: { type: 'named', resourceId: target }, permissions: [permission], shareId
   })
   const share = id => ({
-    id, status: 'accepted', producerAccount: producer.account, consumerAccount: consumer.account, region
+    id, status: 'accepted', producerAccount: producer.account, consumerAccount: consumer.account, region: sourceRegion
   })
   const snapshot = {
     schemaVersion: 1, resources, principals: [caller],
@@ -758,4 +762,105 @@ test('AWS documentation conflict evidence keeps original English quotes', () => 
     'Valid Values: `FOREIGN | ALL | FEDERATED`'
   ])
   assert.ok(evidence.sources.every(source => !Object.hasOwn(source, 'translation')))
+})
+
+test('u106#20 P2-1 RLS management uses the persisted Catalog for authorization', () => {
+  const foreignCatalog = resource('foreign', 'catalog', undefined, { account: 'A' })
+  const policy = { id: 'policy', catalogId: catalog.id, attachmentColumns: [], predicate: 'TRUE', status: 'VALID' }
+  const snapshot = {
+    schemaVersion: 1, resources: [catalog, foreignCatalog], rlsPolicies: [policy], grants: [],
+    principals: [{ ...principal, admin: 'full' }, { ...principal, id: 'foreign-admin', account: 'A', admin: 'full' }],
+    iam: ['p', 'foreign-admin'].map(principalId => ({
+      id: 'iam-' + principalId, principalId, action: 'lakeformation:UpdateRLSPolicy', resource: '*', status: 'allow'
+    })),
+    completeness: { grants: 'complete', resources: 'complete' }
+  }
+  const run = (principalId, catalogId) => simulate(snapshot, { principalId, region, operation: {
+    type: 'UpdateRLSPolicy', targetId: policy.id, predicate: 'FALSE', catalogId
+  } }).operation
+  assert.equal(run('p', catalog.id).status, 'allow')
+  assert.equal(run('foreign-admin').status, 'deny')
+  const conflict = run('foreign-admin', foreignCatalog.id)
+  assert.equal(conflict.status, 'deny')
+  assert.ok(conflict.evidence.some(item => item.kind === 'inputConflict' && item.records.includes(policy.id)))
+})
+
+test('u106#20 P2-3 RLS rejects comma-separated FROM and CROSS JOIN', () => {
+  const policy = resource('policy', 'rlsPolicy', 'c')
+  const first = { ...table, registration: 'lf' }
+  const second = { ...first, id: 'other', name: 'other' }
+  const changes = { resources: [catalog, database, first, second, policy] }
+  const check = (clause, references = ['t', 'other']) => scenario({
+    type: 'UpdateRLSPolicy', targetId: policy.id, references,
+    predicate: 'EXISTS (SELECT a.id, b.id FROM d.t AS a ' + clause + ')'
+  }, changes)
+  const inner = 'INNER JOIN d.other AS b ON a.id = b.id'
+  assert.equal(check(inner).status, 'allow')
+  assert.equal(check(inner, ['t']).status, 'unknown')
+  for (const clause of ['CROSS JOIN d.other AS b', ', d.other AS b']) {
+    assert.equal(step(check(clause), 'policyPredicate'), 'deny')
+    assert.equal(check(clause).status, 'deny')
+  }
+})
+
+test('u106#20 P2-4 Athena uses a workgroup ARN in the query Region', () => {
+  const snapshot = structuredClone(demoSnapshot)
+  const query = structuredClone(demoQuery)
+  assert.equal(simulate(snapshot, query).operation.status, 'allow')
+  const arn = query.operation.workgroupArn.replace(query.region, 'us-west-2')
+  query.operation.workgroupArn = arn
+  snapshot.iam.find(record => record.action === 'athena:StartQueryExecution').resource = arn
+  const result = simulate(snapshot, query).operation
+  assert.equal(step(result, 'source'), 'allow')
+  assert.equal(result.status, 'deny')
+  assert.ok(result.evidence.some(item => item.code === 'operation.athenaWorkgroupRegionMismatch'))
+})
+
+test('u106#20 P2-4 a local Athena workgroup can use a local link to a cross-Region source', () => {
+  const { run, baseLink } = crossAccountAthena('us-west-2')
+  assert.equal(run({ targetId: baseLink.id }).status, 'allow')
+})
+
+test('u106#20 P2-5 direct RLS attachment needs a live base table', () => {
+  const policy = resource('policy', 'rlsPolicy', 'c', { attachmentColumns: columns })
+  const check = (parent, item) => scenario({
+    type: 'AttachRLSPolicy', targetId: policy.id, tableId: item.id, setDefault: true
+  }, { principal: { ...principal, admin: 'full' }, resources: [catalog, parent, item, policy] })
+  assert.equal(check(database, table).status, 'allow')
+  for (const invalid of [{ ...table, deleted: true }, { ...table, type: 'tableLink' }, { ...table, type: 'view' }]) {
+    assert.equal(step(check(database, invalid), 'attachmentTarget'), 'deny')
+  }
+  assert.equal(step(check({ ...database, deleted: true }, table), 'attachmentTarget'), 'deny')
+})
+
+test('u106#20 P2-6 RLS update validates with immutable persisted AttachmentColumns', () => {
+  const policy = resource('policy', 'rlsPolicy', 'c', { attachmentColumns: [{ name: 'id', type: 'int' }] })
+  const changes = { resources: [catalog, policy] }
+  const check = (predicate, fields) => scenario({
+    type: 'UpdateRLSPolicy', targetId: policy.id, predicate, ...fields
+  }, changes)
+  const attachmentColumns = [{ name: 'other', type: 'int' }]
+  assert.equal(check('id = 2').status, 'allow')
+  assert.equal(check('other = 1').status, 'deny')
+  assert.equal(check('other = 1', { attachmentColumns }).status, 'deny')
+  assert.equal(check('other = 1', { proposedResource: { attachmentColumns } }).status, 'deny')
+})
+
+test('u106#20 P2-7 GetTable validates the input and returned Glue object types', () => {
+  const link = resource('l', 'tableLink', 'd', { targetId: 't' })
+  const wrongLink = { ...link, id: 'wrong', targetId: 'd' }
+  const dbLink = resource('dl', 'databaseLink', 'c', { targetId: 'd' })
+  const view = resource('v', 'view', 'd')
+  const changes = { resources: [catalog, database, table, link, wrongLink, dbLink, view] }
+  const get = (targetId, databaseId = 'd', fields) => scenario({ type: 'GetTable', targetId, databaseId, ...fields }, changes)
+  assert.equal(get('t').status, 'allow')
+  assert.equal(get('v').status, 'allow')
+  assert.equal(get('l').targetId, 't')
+  assert.equal(get(undefined, 'dl', { name: 't' }).targetId, 't')
+  assert.equal(get('dl', 'dl', { name: 't' }).targetId, 't')
+  assert.equal(get('l', 'dl').targetId, 'l')
+  for (const invalid of [get('d'), get('wrong'), get('d', 'dl'), get('wrong', 'dl')]) {
+    assert.equal(invalid.status, 'deny')
+    assert.equal(invalid.targetId, undefined)
+  }
 })

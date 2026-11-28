@@ -15,6 +15,7 @@ const local = (policies, extra) => evaluateIam(snapshot([{ policies, ...extra }]
 
 test('T19 organizational SCP requires Allow at every level and does not erase the LF result', () => {
   const scp = { applies: true, complete: true, levels: [[allow], [], [allow]] };
+  assert.equal(local({ resource: [resourcePolicy], scp: { ...scp, levels: [[], [allow], [allow]] } }).status, 'deny');
   assert.equal(local({ resource: [resourcePolicy], scp }).status, 'deny');
   assert.equal(local({ resource: [resourcePolicy], scp: { ...scp, levels: [[allow], [allow], [allow]] } }).status, 'allow');
   assert.equal(local({ resource: [resourcePolicy], scp: { ...scp, complete: false } }).status, 'unknown');

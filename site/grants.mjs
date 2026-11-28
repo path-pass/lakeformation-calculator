@@ -1,8 +1,8 @@
 import { msg } from './diagnostics.mjs'
 import { validatePredicate } from './rows.mjs'
-import { isLfTagValue, isTagExpression, savedExpression } from './lf-tag-input.mjs'
-import { lookupRequestAttribute } from './request-attributes.mjs'
-import { coversS3Path, deletedGlueObject, evaluateShare, locationPath, registrationFor, s3Path, shareResourceIds } from './resource-facts.mjs'
+import { isLfTagValue, isTagExpression, savedExpression, savedExpressionRecords } from './lf-tag-input.mjs'
+import { lookupRequestAttribute, matchRequestAttribute } from './request-attributes.mjs'
+import { catalogIdFor, coversS3Path, deletedGlueObject, evaluateShare, locationPrefix, registrationFor, shareResourceIds } from './resource-facts.mjs'
 import { evidenceId, recordIds } from './evidence.mjs'
 
 const docs = 'https://docs.aws.amazon.com/lake-formation/latest/dg/'
@@ -76,11 +76,11 @@ function combine(kind, decisions, fallback = known(kind === 'and' ? 'allow' : 'd
 const every = (...decisions) => combine('and', decisions)
 const any = (decisions, fallback) => combine('or', decisions, fallback)
 
-function completeness(snapshot, set, resource) {
-  const state = snapshot.completeness?.[set]
+function completeness(ctx, set, resource) {
+  const state = ctx.snapshot.completeness?.[set]
   return typeof state === 'string'
     ? state
-    : state?.[resource?.id] ?? state?.[resource?.catalogId] ?? state?.[resource?.account] ?? state?.default
+    : state?.[resource.id] ?? state?.[catalogId(ctx, resource)] ?? state?.[resource.account] ?? state?.default
 }
 
 function contextFor(snapshot) {
@@ -114,8 +114,8 @@ function contextFor(snapshot) {
   }
   return {
     snapshot, resources, principals, grants: mapById(snapshot.grants),
-    filters: mapById(snapshot.filters), expressions: mapById(snapshot.expressions), shares: mapById(snapshot.shares),
-    ancestors: new Map(), tags: new Map(), compatibility: new Map(), regions: new Map(), registrations: new Map(), deleted: new Map(),
+    filters: mapById(snapshot.filters), expressions: savedExpressionRecords(snapshot), shares: mapById(snapshot.shares),
+    ancestors: new Map(), catalogIds: new Map(), tags: new Map(), compatibility: new Map(), regions: new Map(), registrations: new Map(), deleted: new Map(),
     sharedResources, unscopedShares,
   }
 }
@@ -139,8 +139,8 @@ function ancestors(ctx, resource) {
 }
 
 function catalogId(ctx, resource) {
-  return resource.type === 'catalog' ? resource.id : resource.catalogId
-    ?? ancestors(ctx, resource).find(ancestor => ancestor.type === 'catalog')?.id
+  if (!ctx.catalogIds.has(resource.id)) ctx.catalogIds.set(resource.id, catalogIdFor(resource, ctx.resources))
+  return ctx.catalogIds.get(resource.id)
 }
 
 function inactive(ctx, resource) {
@@ -189,17 +189,16 @@ function tagsFor(ctx, resource) {
 }
 
 function expressionFor(ctx, selector) {
-  const saved = ctx.expressions.get(selector?.expressionId) ?? ctx.resources.get(selector?.expressionId)
+  const saved = ctx.expressions.get(selector?.expressionId)
   const expression = selector?.expression ?? savedExpression(saved)
   return isTagExpression(expression) ? expression : undefined
 }
 
 function withinLocation(ctx, parent, child) {
-  const prefix = locationPath(parent) ?? s3Path(parent.name)
-  const path = locationPath(child) ?? s3Path(child.name)
   return parent.type === 'location' && child.type === 'location' && parent.account === child.account
-    && parent.region === child.region && catalogId(ctx, parent) === catalogId(ctx, child)
-    && coversS3Path(prefix, path)
+    && parent.region === child.region
+    && (parent.registrationCatalogId ?? catalogId(ctx, parent)) === (child.registrationCatalogId ?? catalogId(ctx, child))
+    && coversS3Path(locationPrefix(parent).prefix, locationPrefix(child).prefix)
 }
 
 function scopeMatch(ctx, selector, resource, grant) {
@@ -217,9 +216,10 @@ function scopeMatch(ctx, selector, resource, grant) {
   if (selector.type === 'allTables') return resource.type === 'table' && resource.parentId === selector.databaseId ? matched : null
   if (selector.type === 'anyTable') return resource.type === 'table' && catalogId(ctx, resource) === selector.catalogId ? matched : null
   if (selector.type !== 'tagPolicy' || resource.type !== (selector.resourceType ?? 'table')) return null
-  const definition = ctx.expressions.get(selector.expressionId) ?? ctx.resources.get(selector.expressionId)
-  const anchor = ctx.resources.get(selector.catalogId ?? definition?.catalogId)
-  if ((selector.catalogId ?? definition?.catalogId) && (selector.catalogId ?? definition?.catalogId) !== catalogId(ctx, resource)) return null
+  const definition = ctx.expressions.get(selector.expressionId)
+  const catalog = selector.catalogId ?? (definition && catalogIdFor(definition, ctx.resources)) ?? definition?.catalogId
+  const anchor = ctx.resources.get(catalog)
+  if (catalog && catalog !== catalogId(ctx, resource)) return null
   if (anchor && (anchor.account !== resource.account || anchor.region !== resource.region)) return null
   const account = grant?.account ?? grant?.producerAccount ?? ctx.shares.get(grant?.shareId)?.producerAccount ?? anchor?.account ?? ctx.principals.get(grant?.grantorId)?.account ?? ctx.principals.get(grant?.principalId)?.account
   const region = grant?.region ?? anchor?.region ?? definition?.region
@@ -235,7 +235,7 @@ function scopeMatch(ctx, selector, resource, grant) {
   const tableMatched = matchesTags(expression, tags)
   const columns = resource.type === 'table' ? names.filter(name => matchesTags(expression, columnTags[name])) : names
   if (!tableMatched && !columns.length) {
-    if (['partial', 'unknown'].includes(completeness(ctx.snapshot, 'tags', resource))) return { ...matched, decision: result('unknown', 'R2', msg('grant.partialTagAssignments'), ids) }
+    if (['partial', 'unknown'].includes(completeness(ctx, 'tags', resource))) return { ...matched, decision: result('unknown', 'R2', msg('grant.partialTagAssignments'), ids) }
     return null
   }
   if (resource.type === 'table' && !names.length && !Array.isArray(resource.columns)) {
@@ -253,9 +253,7 @@ function conditionMatch(condition, principal, query, rule, ids) {
   if (condition.status && ['allow', 'deny', 'unknown'].includes(condition.status)) return result(condition.status, rule, msg('grant.observedCondition'), ids)
   if (!condition.tags || !Object.keys(condition.tags).length) return result('unknown', rule, msg('grant.missingAttributeCondition'), ids)
   const checks = Object.entries(condition.tags).map(([key, values]) => {
-    const { status: fact, value } = lookupRequestAttribute(principal, query.context, key)
-    const status = fact === 'uncollected' || !Array.isArray(values) || !values.every(item => typeof item === 'string') ? 'unknown'
-      : fact === 'available' && typeof value === 'string' && values.includes(value) ? 'allow' : 'deny'
+    const status = matchRequestAttribute(principal, query.context, key, values)
     return result(status, rule, msg('grant.checkAttribute', { key }), ids)
   })
   return every(...checks)
@@ -343,16 +341,20 @@ function resourceShareChecks(ctx, resource) {
   return known('allow')
 }
 
+function crossAccountGrantUnsupported(resource, action, grant, recipient) {
+  return ['lfTagExpression', 'catalogLink', 'databaseLink', 'tableLink'].includes(resource.type)
+    || (resource.type === 'database' && ['ALL', 'DROP'].includes(action))
+    || (resource.type === 'filter' && action === 'DESCRIBE') || action === 'SUPER_USER'
+    || recipient?.type === 'identityCenter' || Boolean(grant?.condition)
+}
+
 function sharing(ctx, grant, resource, recipient, action, proposed = false, consumerAccount) {
   const record = ctx.shares.get(grant.shareId)
   const ids = [grant.id, resource.id, record?.id]
   const account = recipient?.account ?? (/^\d{12}$/.test(grant.principalId) ? grant.principalId : undefined)
   const external = recipient?.type === 'organization' || recipient?.type === 'ou' || account && account !== resource.account
   if (!external) return known('allow')
-  if (['lfTagExpression', 'catalogLink', 'databaseLink', 'tableLink'].includes(resource.type)
-    || (resource.type === 'database' && ['ALL', 'DROP'].includes(action))
-    || (resource.type === 'filter' && action === 'DESCRIBE')
-    || recipient?.type === 'identityCenter' || grant.condition) {
+  if (crossAccountGrantUnsupported(resource, action, grant, recipient)) {
     return result('deny', 'R6', msg('grant.crossAccountGrantUnsupported'), ids)
   }
   const aggregate = aggregateTypes.includes(recipient?.type) || /^\d{12}$/.test(grant.principalId)
@@ -395,7 +397,7 @@ function sharing(ctx, grant, resource, recipient, action, proposed = false, cons
   if (grant.effective === true && !grant.shareId) {
     return every(prerequisite, result('allow', 'R6', msg('grant.observedExternalGrant'), ids))
   }
-  const missing = !record && completeness(ctx.snapshot, 'shares', resource) === 'complete'
+  const missing = !record && completeness(ctx, 'shares', resource) === 'complete'
   return result(missing ? 'deny' : 'unknown', 'R6', missing ? msg('grant.noShareInCompleteSnapshot') : msg('fact.shareStateUnknown'), ids)
 }
 
@@ -429,7 +431,7 @@ function selectScope(ctx, grant, resource, matched) {
     if (datashare || nested) checks.push(result('deny', 'R4', msg('grant.cellFilterUnsupported'), ids))
   }
   const selection = [grant.columns, filter?.columns].find(item => item?.exclude) ?? grant.columns ?? filter?.columns
-  return { ...matched, columns, predicates, partial, selection, decision: every(...checks) }
+  return { ...matched, columns, predicates, predicateSources: predicates.map(() => filter.id), partial, selection, decision: every(...checks) }
 }
 
 function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Set()) {
@@ -470,7 +472,7 @@ function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Se
   if (grant.upstreamId) {
     const upstream = ctx.grants.get(grant.upstreamId)
     if (!upstream) {
-      const available = completeness(ctx.snapshot, 'grants', resource) === 'complete'
+      const available = completeness(ctx, 'grants', resource) === 'complete'
       decision = every(decision, result(available ? 'deny' : 'unknown', 'R6', msg('grant.missingActiveUpstreamGrant'), ids))
     } else if (seen.has(grant.id)) {
       decision = every(decision, result('unknown', 'R6', msg('grant.upstreamGrantCycle'), ids, { kind: 'inputConflict' }))
@@ -493,6 +495,7 @@ function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Se
       if (upper && action === 'SELECT') {
         scope = {
           ...scope, columns: intersection(scope.columns, upper.columns), predicates: [...upper.predicates, ...scope.predicates],
+          predicateSources: [...(upper.predicateSources ?? []), ...(scope.predicateSources ?? [])],
           partial: scope.partial || upper.partial,
         }
       }
@@ -602,7 +605,7 @@ function compatibilityFor(ctx, resource, grants) {
   if (typeof resource.iamAllowedPrincipals === 'boolean') return known(resource.iamAllowedPrincipals ? 'allow' : 'deny')
   return records.length
     ? result('allow', 'R7', msg('grant.iamAllowedPrincipalsFound'), records.map(grant => grant.id))
-    : result(completeness(ctx.snapshot, 'grants', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.iamAllowedPrincipalsUnverified'), [resource.id])
+    : result(completeness(ctx, 'grants', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.iamAllowedPrincipalsUnverified'), [resource.id])
 }
 
 function hybridFor(ctx, resource, principal, query, grants) {
@@ -623,7 +626,7 @@ function hybridFor(ctx, resource, principal, query, grants) {
       const hasDatabaseOptIn = optIns.some(candidate => candidate.effective !== false && !candidate.revoked
         && candidate.account === opt.account && candidate.principalId === opt.principalId
         && candidate.selector?.type === 'named' && candidate.selector.resourceId === resource.parentId)
-      if (!hasDatabaseOptIn) return result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.crossAccountWildcardDatabaseOptIn'), ids)
+      if (!hasDatabaseOptIn) return result(completeness(ctx, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.crossAccountWildcardDatabaseOptIn'), ids)
     }
     return every(scope.decision, identity, conditionMatch(opt.condition, principal, query, 'R7', ids), result('allow', 'R7', msg('grant.optInMatched'), ids))
   }).filter(Boolean)
@@ -631,7 +634,7 @@ function hybridFor(ctx, resource, principal, query, grants) {
   if (iamTypes.includes(principal.type) && project.status === 'available' && typeof project.value === 'string') {
     opts.push(result('allow', 'R7', msg('grant.dataZoneProjectOptIn'), [principal.id, resource.id], { sources: [{ url: docs + 'abac-considerations.html' }] }))
   }
-  const defaultOptIn = result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.noOptIn'), [principal.id, resource.id])
+  const defaultOptIn = result(completeness(ctx, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', msg('grant.noOptIn'), [principal.id, resource.id])
   const opted = any(opts.length ? [...opts, defaultOptIn] : [defaultOptIn])
   let metadata = iamAllowed.status === 'deny' || opted.status === 'allow' ? 'lf'
     : iamAllowed.status === 'allow' && opted.status === 'deny' ? 'iam' : 'unknown'
@@ -769,7 +772,7 @@ function metadataPaths(ctx, entries, principal) {
       target.derived.push({ ...path, decision: derived, columns: full ? (target.resource.columns ?? []).map(column => column.name) : path.columns })
     }
     const parent = entries.get(resource.parentId)
-    const catalog = entries.get(resource.catalogId ?? ancestors(ctx, resource).find(item => item.type === 'catalog')?.id)
+    const catalog = entries.get(catalogId(ctx, resource))
     for (const path of candidates) {
       if (localIam(entry) && ['table', 'view', 'database', 'tableLink', 'databaseLink', 'udf', 'catalogLink'].includes(resource.type)) {
         add(entry, path, msg('grant.objectDescribeFromPermission'), path.action !== 'SELECT')
@@ -813,7 +816,7 @@ function shareForEntry(ctx, entry) {
   })
   const proofs = paths.filter(path => path.share)
   const associatedShareIds = unique(proofs.filter(path => path.share.status === 'allow').flatMap(path => path.associatedShareIds))
-  const complete = completeness(ctx.snapshot, 'shares', resource) === 'complete'
+  const complete = completeness(ctx, 'shares', resource) === 'complete'
   const fallback = result(complete ? 'deny' : 'unknown', 'R6', msg('grant.noResourceShare'), [resource.id, principal.id])
   const decision = every(resourceShareChecks(ctx, resource), any([...proofs.map(path => path.share),
     ...relevant.map(share => evaluateShare(share, resource, principal.account, { associated: associatedShareIds.includes(share.id) }))], fallback))
@@ -823,8 +826,7 @@ function shareForEntry(ctx, entry) {
 function optionScopes(entry, action, matching) {
   const { resource, principal } = entry
   const scopes = matching.filter(path => ['allow', 'unknown'].includes(path.grantable.status)).map(path => {
-    const localOnly = path.localOnly || principal.account !== resource.account
-      || ['lfTagExpression', 'catalogLink', 'databaseLink', 'tableLink'].includes(resource.type)
+    const localOnly = path.localOnly || principal.account !== resource.account || crossAccountGrantUnsupported(resource, action, path.grant)
     const recipientScope = { type: localOnly ? 'sameAccount' : 'localOrEligibleExternal', account: principal.account }
     const iamPrerequisites = [{ action: 'lakeformation:GrantPermissions', status: 'unknown' }]
     if (!localOnly && resource.type !== 'location') iamPrerequisites.push({ action: 'ram:CreateResourceShare', status: 'unknown', when: 'externalRam' })
@@ -853,7 +855,7 @@ function finishEntry(ctx, entry) {
     }
   }
   entry.select = paths.filter(path => path.action === 'SELECT' && !path.management).map(path => ({
-    columns: path.columns, predicates: path.predicates, partial: path.partial ?? false, super: path.super ?? false,
+    columns: path.columns, predicates: path.predicates, predicateSources: path.predicateSources, partial: path.partial ?? false, super: path.super ?? false,
     crossAccount: entry.principal.account !== resource.account, grantable: path.grantable, ...path.decision,
   }))
   const data = paths.filter(path => path.action === 'SELECT' && !path.management)
@@ -890,11 +892,11 @@ export function buildGrants(snapshot, principal, query = {}) {
   const entries = new Map()
   for (const resource of ctx.resources.values()) {
     const deleted = inactive(ctx, resource)
-    const complete = completeness(snapshot, 'grants', resource) === 'complete'
+    const complete = completeness(ctx, 'grants', resource) === 'complete'
     const missing = result(deleted || complete ? 'deny' : 'unknown', 'R1', deleted ? msg('grant.deletedGlueObject')
       : complete ? msg('grant.noPermissionInCompleteSnapshot') : msg('grant.incompleteGrantCollection'), [principal.id, resource.id, deleted?.id], { kind: complete || deleted ? undefined : 'missingEvidence' })
     entries.set(resource.id, {
-      resource, principal, missing, permissions: Object.create(null), select: [], derived: [], ...tagsFor(ctx, resource),
+      resource, principal, catalogId: catalogId(ctx, resource), missing, permissions: Object.create(null), select: [], derived: [], ...tagsFor(ctx, resource),
       paths: pathsFor(ctx, resource, principal, query, grants), hybrid: hybridFor(ctx, resource, principal, query, grants),
     })
   }
@@ -923,7 +925,7 @@ function sourceScopeSharing(ctx, source, anchor, recipient, action, actor) {
 
 function proposalAuth(ctx, actor, recipient, grant, action, anchor, entries, query) {
   const ids = [grant.id, actor.id, recipient.id, anchor?.id]
-  const complete = completeness(ctx.snapshot, 'grants', anchor) === 'complete'
+  const complete = completeness(ctx, 'grants', anchor) === 'complete'
   const absent = result(complete ? 'deny' : 'unknown', 'R5', msg('grant.regrantScopeNotCovered'), ids)
   const local = actor.account === anchor?.account
   const aggregate = aggregateTypes.includes(recipient.type) || ['IAMAllowedPrincipals', 'ALLIAMPrincipals'].includes(recipient.id)
@@ -1109,8 +1111,9 @@ export function evaluateGrant(snapshot, principal, operation, entries, query = {
   const recipient = ctx.principals.get(grant.principalId) ?? (/^\d{12}$/.test(grant.principalId) ? { id: grant.principalId, account: grant.principalId, type: 'account' }
     : ['ALLPrincipals', 'ALLIAMPrincipals', 'IAMAllowedPrincipals'].includes(grant.principalId) ? { id: grant.principalId, account: principal.account, type: 'virtual' } : null)
   if (!recipient) return result('unknown', 'R5', msg('grant.recipientIdentityUnverified'), [grant.id, grant.principalId])
+  const definition = ctx.expressions.get(selector.expressionId)
   const anchor = ctx.resources.get(selector.resourceId ?? selector.databaseId ?? selector.catalogId
-    ?? ctx.expressions.get(selector.expressionId)?.catalogId)
+    ?? catalogIdFor(definition, ctx.resources))
   if (!anchor) return result('unknown', 'R5', msg('grant.proposalScopeUnresolved'), [grant.id, selector.resourceId, selector.databaseId, selector.catalogId])
   const targets = selector.type === 'named' ? [anchor] : [...ctx.resources.values()].filter(resource => scopeMatch(ctx, selector, resource, grant))
   const checkTarget = selector.type === 'named' ? anchor

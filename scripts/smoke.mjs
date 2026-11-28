@@ -63,6 +63,9 @@ if (process.argv.includes('--serve')) {
         for (const match of code.matchAll(/(?:^|\n)\s*(?:import|export) .*? from ['"]([^'"]+)['"]/g)) {
           await readAsset(match[1], url);
         }
+        for (const match of code.matchAll(/new Worker\(new URL\(['"]([^'"]+)['"], import\.meta\.url\)/g)) {
+          await readAsset(match[1], url);
+        }
       }
     }
     for (const match of html.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="([^"]+)"/g)) {
