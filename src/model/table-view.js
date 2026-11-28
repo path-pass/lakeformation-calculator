@@ -5,16 +5,19 @@ import { decisionSignature, grantAndFilterRecords, normalStatus, uncertaintyCaus
 const plainPredicates = new Set(['TRUE', 'FALSE', '?', undefined, null]);
 
 /**
- * A visible column's row range is partly undetermined when the calculation says so (`rowRange`), counting only
- * the paths that take effect. The condition text is only displayed and never read for a status.
+ * Whether a visible column's rows are determined comes only from the calculation's `rowRange`, which counts the
+ * paths that take effect. It is read first, so a condition shown as TRUE never reads as "all rows" while the
+ * calculation says the range is undetermined. The condition text only tells a known range of all rows from a filtered one.
  */
 function columnScope(column) {
   const status = normalStatus(column.status);
   const predicate = column.predicate;
+  const shown = plainPredicates.has(predicate) ? undefined : predicate;
   if (status === 'deny') return { kind: 'hidden' };
-  if (status === 'unknown') return { kind: 'unknown', predicate: plainPredicates.has(predicate) ? undefined : predicate };
+  if (status === 'unknown') return { kind: 'unknown', predicate: shown };
+  if (column.rowRange !== 'known') return { kind: 'someRowsUnknown', predicate: shown };
   if (predicate === 'TRUE' || predicate === undefined) return { kind: 'allRows' };
-  return { kind: column.rowRange === 'uncertain' ? 'someRowsUnknown' : 'someRows', predicate };
+  return { kind: 'someRows', predicate };
 }
 
 export function tableView(result, tableId, snapshot) {

@@ -19,7 +19,8 @@ function selectScope(item) {
     total: columns.length,
     visible: visible.length,
     unknown: columns.filter(column => column.status === 'unknown').length,
-    rowLimited: visible.some(column => column.predicate !== undefined && column.predicate !== 'TRUE'),
+    // Undetermined rows (the calculation's rowRange) count as limited too: they are never shown as the whole table.
+    rowLimited: visible.some(column => column.rowRange !== 'known' || column.predicate !== undefined && column.predicate !== 'TRUE'),
   };
 }
 

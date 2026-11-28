@@ -804,6 +804,16 @@ function compileTree(node, mode, expected) {
   }
 }
 
+// Constructs the evaluator never computes itself: each row then needs an observation from the request
+// (context.predicateResults), so the rows the condition selects are not known from the scenario alone.
+function needsObservation(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) return node.some(needsObservation);
+  if (node.kind === 'subquery') return true;
+  if (node.kind === 'function' && (['MIN', 'MAX', 'EXTRACT', 'CAST'].includes(node.fn) || node.direction)) return true;
+  return Object.values(node).some(value => typeof value === 'object' && needsObservation(value));
+}
+
 function compilePredicate(text, resource, mode, recordId) {
   const rule = mode === 'RLS' ? 'R9' : 'R4';
   const url = mode === 'RLS' ? RLS : DCF;
@@ -839,7 +849,7 @@ function compilePredicate(text, resource, mode, recordId) {
       throw new PredicateIssue(msg('row.dcfComparisonRequired'));
     }
     return {
-      ...parsed, status: 'allow', evidence: [],
+      ...parsed, status: 'allow', evidence: [], observationRequired: needsObservation(parsed.tree),
       evaluate(row, options) {
         const state = { ...options, row, issues: [] };
         let bits;
@@ -914,8 +924,8 @@ function predicateRange(text, resource, mode, extra, recordId) {
   const compiled = compilePredicate(text, resource, mode, recordId);
   return {
     text,
-    // A condition that cannot be used is undetermined for every row; a usable one is a known range.
-    uncertain: compiled.status !== 'allow',
+    // A condition that cannot be used, or that needs an observation for every row, leaves its rows undetermined.
+    uncertain: compiled.status !== 'allow' || compiled.observationRequired === true,
     evidence: [...extra, ...compiled.evidence],
     evaluate(row, options) {
       const matching = Array.isArray(options.predicateResults) ? options.predicateResults.filter(record =>

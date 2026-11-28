@@ -164,6 +164,7 @@ sampleScenario.samples.events = [{ label: '', n: 123, note: 'NULL' }, { label: '
 const contextScenario = structuredClone(demoSnapshot);
 contextScenario.grants.push({ id: 'g-auditor-sales', principalId: 'auditor', selector: { type: 'named', resourceId: 'orders' },
   permissions: ['SELECT'], condition: { tags: { department: ['sales'] } } });
+const synthetic = { account: '111122223333', region: 'ap-northeast-1' };
 const partialScenario = structuredClone(demoSnapshot);
 partialScenario.completeness.grants = 'partial';
 
@@ -221,6 +222,28 @@ try {
     await page.button(text('app.json.apply'));
     await page.idle();
     await page.waitFor(`!${jsonBox}`, 'the JSON dialog to close');
+  };
+  const requestBox = `__input(${JSON.stringify(text('app.ask.moreJson'))})`;
+  const setRequest = async request => {
+    if (!await page.eval(`!!${requestBox}`)) await page.button('▸ ' + text('app.ask.more'));
+    await page.eval(`__set(${requestBox}, ${JSON.stringify(typeof request === 'string' ? request : JSON.stringify(request))})`);
+  };
+  const opTitle = async () => {
+    await page.button(text('app.ask.go'));
+    return page.waitFor("document.getElementById('op-title')?.textContent", 'the operation answer');
+  };
+  const dataTitle = async () => {
+    await page.button(text('app.ask.go'));
+    return page.waitFor("document.getElementById('verdict-title')?.textContent", 'the data answer');
+  };
+  const rlsScenario = (policy, samples) => {
+    const scenario = structuredClone(demoSnapshot);
+    scenario.grants = scenario.grants.filter(grant => !['g-orders-id', 'g-orders-totals'].includes(grant.id));
+    scenario.grants.push({ id: 'g-all', principalId: 'analyst', selector: { type: 'named', resourceId: 'orders' }, permissions: ['SELECT'] });
+    scenario.rlsPolicies.push({ ...synthetic, id: 'rls', name: 'Synthetic', catalogId: 'catalog', attachmentColumns: [], ...policy });
+    scenario.rlsAttachments.push({ ...synthetic, id: 'bind', policyId: 'rls', selector: { type: 'named', resourceId: 'orders' }, scope: { type: 'default' } });
+    if (samples) scenario.samples.orders = samples; else delete scenario.samples.orders;
+    return scenario;
   };
   const checks = {
     // #5 P3-1: the Answer step opens only an answer that exists for the current scenario and question.
@@ -406,13 +429,16 @@ try {
     // u113#5 P2-3 / #7 P2-2: a grant through the caller's group keeps the source table view.
     async groupGrantSourceView() {
       const scenario = structuredClone(demoSnapshot);
-      scenario.principals.push({ account: '111122223333', id: 'analysts-group', type: 'group' });
-      scenario.principals.find(item => item.id === 'analyst').groups = ['analysts-group'];
-      scenario.grants.find(grant => grant.id === 'g-orders-id').principalId = 'analysts-group';
+      scenario.principals.push({ account: '111122223333', id: 'reporting-team', name: 'Synthetic Reporting Team', type: 'group' });
+      scenario.principals.find(item => item.id === 'analyst').groups = ['reporting-team'];
+      scenario.grants = scenario.grants.filter(grant => !['g-orders-id', 'g-orders-totals'].includes(grant.id));
+      scenario.grants.push({ id: 'g-team', principalId: 'reporting-team', selector: { type: 'named', resourceId: 'orders' }, permissions: ['SELECT'] });
       await loadScenario(scenario);
       await page.button(text('app.kind.op'));
       await page.button(text('app.ask.go'));
       await page.waitFor("!!document.getElementById('op-title')", 'the Athena answer');
+      // u113#12 P2-2: the timeline names the same reader as the source table view, not the grantee group.
+      assert.equal(await page.eval(`[...document.querySelectorAll('.timeline > .tl')].find(item => item.querySelector('.tl-toggle').textContent.startsWith(${JSON.stringify(text('ui.step.source'))}))?.querySelector('.who').textContent`), 'RetailAnalyst');
       await page.button(text('app.answer.tab.source', { table: 'retail.orders' }));
       await page.waitFor(`!!document.getElementById('verdict-title')`, 'the source table view');
       assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceAsNote', { principal: 'RetailAnalyst' }))})`));
@@ -458,6 +484,140 @@ try {
       await page.button(text('app.ask.go'));
       await page.waitFor(`!!document.getElementById('verdict-title')`, 'the answer');
       assert.equal(await page.eval("document.getElementById('verdict-title').textContent"), text('app.data.title.partial'));
+    },
+    // u113#10 P2-1: the S3 path slot decides the object; a JSON objectArn for another object is ignored.
+    async s3PathSlotOwnsObject() {
+      const scenario = structuredClone(demoSnapshot);
+      for (const [object, status] of [['selected', 'deny'], ['other', 'allow']]) {
+        scenario.iam.push({ id: object + '-read', principalId: 'analyst', action: 's3:GetObject', scope: 'callerStorage', resource: 'arn:aws:s3:::synthetic-review/' + object, status });
+      }
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await page.choose(text('app.slot.operation'), text('ui.ops.S3GetObject'));
+      const path = 's3://synthetic-review/selected';
+      await page.eval(`__set(__find('input[aria-label=${JSON.stringify(text('app.slot.path'))}]'), ${JSON.stringify(path)})`);
+      await setRequest({ operation: { encrypted: false, bucketAccount: synthetic.account, objectArn: 'arn:aws:s3:::synthetic-review/other' } });
+      assert.equal(await opTitle(), text('app.op.title.files.deny', { path }));
+    },
+    // u113#10 P2-2: replacing the scenario drops request observations such as context.predicateResults.
+    async replacementDropsContextObservations() {
+      const predicate = 'EXISTS (SELECT 1 FROM retail.products)';
+      const scenario = rlsScenario({ predicate, referenceTableIds: ['products'], status: 'VALID' }, [{ id: '1', region: 'US', total: '2.00' }]);
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await page.button('▸ ' + text('app.ask.more'));
+      const current = JSON.parse(await page.eval(`${requestBox}.value`));
+      current.context = { attributes: { 'context.iam.department': 'sales' },
+        predicateResults: [{ id: 'old-sample-result', principalId: 'analyst', resourceId: 'orders', mode: 'RLS', predicate, sampleIndex: 0, status: 'allow' }] };
+      await setRequest(current);
+      scenario.samples.orders = [{ id: '2', region: 'JP', total: '9.00' }];
+      await loadScenario(scenario);
+      const request = JSON.parse(await page.eval(`${requestBox}.value`));
+      assert.equal(request.context.predicateResults, undefined, 'the observation of the old sample is gone');
+      assert.deepEqual(request.context.attributes, { 'context.iam.department': 'sales' }, 'ordinary request parameters stay');
+    },
+    // u113#11 P2-1: an unfinished request draft cannot bring an old observation back once it is repaired.
+    async unfinishedDraftAcrossReplacement() {
+      await page.button(text('app.kind.op'));
+      await page.button('▸ ' + text('app.ask.more'));
+      const request = JSON.parse(await page.eval(`${requestBox}.value`));
+      request.operation.evidence.resultConfiguration.id = 'old-synthetic-observation';
+      const valid = JSON.stringify(request);
+      await setRequest(valid.slice(0, -1));
+      const scenario = structuredClone(demoSnapshot);
+      Object.assign(scenario.principals.find(item => item.id === 'analyst'), { name: 'Replacement analyst', arn: 'arn:aws:iam::111122223333:role/ReplacementAnalyst' });
+      await loadScenario(scenario);
+      assert.equal(await page.eval(`${requestBox}.value`), valid.slice(0, -1), 'the unfinished draft is kept for the user');
+      await setRequest(valid);
+      await page.waitFor(`!${requestBox}.value.includes('old-synthetic-observation')`, 'the repaired draft to lose the old observation');
+      assert.equal(await opTitle(), text('app.op.title.query.unknown'));
+    },
+    // u113#11 P2-2: Cancel while the whole scenario JSON is being parsed leaves the scenario unchanged.
+    async cancelWholeJson() {
+      const jsonBox = `__find('textarea[aria-label=${JSON.stringify(text('app.json.label'))}]')`;
+      const edited = structuredClone(demoSnapshot);
+      edited.grants = edited.grants.slice(1);
+      const submit = async () => {
+        await page.button(text('app.menu.label'));
+        await page.button(text('app.menu.editJson'));
+        await page.waitFor(`!!${jsonBox}`, 'the JSON dialog');
+        await page.eval(`__set(${jsonBox}, ${JSON.stringify(JSON.stringify(edited))})`);
+        await page.button(text('app.json.apply'));
+        await page.waitFor('window.__check.pending === 1', 'the pending parse');
+      };
+      await page.eval('window.__check.delay = 2000');
+      await submit();
+      await page.button(text('app.cancel'));
+      await page.waitFor(`!${jsonBox}`, 'the dialog to close');
+      assert.equal(await page.eval('window.__check.pending'), 1, 'cancelled before the reply');
+      await page.idle();
+      assert.deepEqual((await page.exportedScenario()).grants.map(grant => grant.id), demoSnapshot.grants.map(grant => grant.id), 'the cancelled JSON is not applied');
+      await submit();
+      await page.idle();
+      await page.waitFor(`!${jsonBox}`, 'the applied dialog to close');
+      assert.deepEqual((await page.exportedScenario()).grants.map(grant => grant.id), edited.grants.map(grant => grant.id), 'without Cancel it applies');
+    },
+    // u113#11 P2-3: a file named like the built-in example is still a file: no example shortcuts, no example observations.
+    async fileNamedExample() {
+      await page.eval(`(() => {
+        const input = document.querySelector('input[type=file]');
+        const data = new DataTransfer();
+        data.items.add(new File([${JSON.stringify(JSON.stringify(demoSnapshot))}], 'example', { type: 'application/json' }));
+        input.files = data.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await page.idle();
+      await page.waitFor(`document.querySelector('.scenario-bar b')?.textContent === 'example'`, 'the file name');
+      assert.equal(await page.eval(`!!__find('button', ${JSON.stringify(text('app.ask.example.athena'))})`), false, 'no built-in shortcuts');
+    },
+    // u113#10 P2-3: a source checked through IAM shows the IAM read check, not a Lake Formation data view.
+    async hybridSourceIam() {
+      const scenario = structuredClone(demoSnapshot);
+      Object.assign(scenario.resources.find(item => item.id === 'orders'), { registration: 'hybrid', iamAllowedPrincipals: true, storageEncrypted: false, bucketAccount: synthetic.account });
+      scenario.locations[0].mode = 'hybrid';
+      scenario.grants = scenario.grants.filter(item => !['g-orders-id', 'g-orders-totals'].includes(item.id));
+      scenario.iam.push({ id: 'read-orders-iam', principalId: 'analyst', action: 's3:GetObject', scope: 'sourceStorage', resource: 'arn:aws:s3:::synthetic-retail/orders/file', status: 'allow' });
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await setRequest({ operation: { workgroupMode: 'iam', workgroupArn: 'arn:aws:athena:ap-northeast-1:111122223333:workgroup/synthetic',
+        sourcePath: 's3://synthetic-retail/orders/file', resultMode: 'managed', defaultDatabaseId: 'default',
+        evidence: { resultConfiguration: { id: 'synthetic-managed-results', status: 'allow' } } } });
+      assert.equal(await opTitle(), text('app.op.title.query.allow'));
+      assert.equal(await page.eval(`!!__find('[role=tab]', ${JSON.stringify(text('app.answer.tab.source', { table: 'retail.orders' }))})`), false, 'no Lake Formation data view');
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceIam', { table: 'retail.orders' }))})`));
+    },
+    // u113#10 P3-1 / #12 P2-1: undetermined rows are never shown as the whole table.
+    async undeterminedRows() {
+      await loadScenario(rlsScenario({ predicate: 'TRUE' }));
+      assert.equal(await dataTitle(), text('app.data.title.partialUncertain'), 'a policy whose status is missing');
+      await fresh();
+      await loadScenario(rlsScenario({ predicate: 'TRUE', status: 'VALID' }));
+      assert.equal(await dataTitle(), text('app.data.title.all'), 'the same policy with its status');
+      await fresh();
+      await loadScenario(rlsScenario({ predicate: 'EXISTS (SELECT 1 FROM retail.products)', referenceTableIds: ['products'], status: 'VALID' }));
+      assert.equal(await dataTitle(), text('app.data.title.partialUncertain'), 'a subquery without samples');
+    },
+    // u113#12 P2-3: the GetTables database slot owns databaseId.
+    async getTablesDatabaseSlot() {
+      await page.button(text('app.kind.op'));
+      await page.choose(text('app.slot.operation'), text('ui.ops.GetTables'));
+      await page.choose(text('app.slot.target'), 'retail');
+      await setRequest({});
+      const plain = await opTitle();
+      await page.button(text('app.answer.change'));
+      await setRequest({ operation: { databaseId: 'default' } });
+      assert.equal(await opTitle(), plain);
+    },
+    // u113#12 P3-1: a link whose target is missing reads as a target problem.
+    async danglingLinkSource() {
+      const scenario = structuredClone(demoSnapshot);
+      scenario.resources.push({ ...synthetic, id: 'dangling', name: 'dangling_orders', type: 'tableLink', parentId: 'default', targetId: 'missing-orders', targetStatus: 'missing' });
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await page.choose(text('app.slot.target'), 'dangling_orders');
+      await opTitle();
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceTargetUnresolved', { table: 'dangling_orders' }))})`), 'the target problem is named');
+      assert.equal(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceActorUnknown'))})`), false, 'no claim of an unknown identity');
     },
     // At 360 px the page itself never scrolls sideways; wide tables scroll inside their own box.
     async narrowLayout() {

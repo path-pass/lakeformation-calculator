@@ -662,6 +662,10 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     }
     const referenced = item?.type === 'view' && actor ? viewSources(item, actor) : { decision: skip, bases: [] }
     if (item && actor) {
+      // Whose rules decide the source table for this request: Lake Formation grants, or IAM for a hybrid table
+      // that is not opted in. Callers show Lake Formation's visible data only for the first.
+      const hybrid = api.entry(item.id, actor)?.hybrid?.metadata
+      details.sourceAccess = hybrid === 'iam' ? 'iam' : hybrid === 'unknown' || !api.entry(item.id, actor) ? 'unknown' : 'lakeFormation'
       const data = together(dataAvailability(item), selection(item, actor, operation.columns, operation.conditionColumns), referenced.decision)
       add('source', data)
       details.source = data

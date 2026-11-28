@@ -135,13 +135,14 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
     { label: t('app.ask.example.auditor'), question: { kind: 'perms', principalId: 'auditor', databaseId: 'retail' } },
     { label: t('app.ask.example.athena'), question: { kind: 'op', principalId: 'analyst' } },
   ];
-  const exampleReady = scenario.label === 'example' && !scenario.edited;
+  // Only the unedited built-in example offers its shortcuts; a file is never taken for it, whatever its name.
+  const exampleReady = scenario.source === 'example' && !scenario.edited;
 
   return (
     <div className="wrap ask">
       <div className="scenario-bar">
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" strokeWidth="1.4" /><path d="M2 6h12" stroke="currentColor" strokeWidth="1.4" /></svg>
-        <b>{scenario.label === 'example' ? t('app.scenario.example') : scenario.label === 'blank' ? t('app.scenario.blank') : scenario.label}{scenario.edited ? t('app.scenario.editedSuffix') : ''}</b>
+        <b>{scenario.source === 'example' ? t('app.scenario.example') : scenario.source === 'blank' ? t('app.scenario.blank') : scenario.name}{scenario.edited ? t('app.scenario.editedSuffix') : ''}</b>
         <span className="tag">{t('app.count.principals', { count: counts.principals })}</span>
         <span className="tag">{t('app.count.tables', { count: counts.tables })}</span>
         <span className="tag">{t('app.count.grants', { count: counts.grants })}</span>

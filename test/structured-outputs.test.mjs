@@ -86,3 +86,46 @@ test('a Resource Link resolves to the resource the calculation follows', () => {
   assert.equal(simulate(snapshot, athena({ targetId: 'orders-link' })).operation.targetId, 'orders');
   assert.deepEqual(simulate(snapshot, athena({ targetId: 'orders-link', columns: ['customer_email'] })).operation.steps.find(step => step.id === 'source').status, 'deny');
 });
+
+const rlsScenario = (policy, samples) => {
+  const snapshot = clone();
+  snapshot.grants = snapshot.grants.filter(grant => !['g-orders-id', 'g-orders-totals'].includes(grant.id));
+  snapshot.grants.push({ id: 'g-all', principalId: 'analyst', selector: { type: 'named', resourceId: 'orders' }, permissions: ['SELECT'] });
+  snapshot.rlsPolicies.push({ ...scope, id: 'rls', name: 'Synthetic', catalogId: 'catalog', attachmentColumns: [], ...policy });
+  snapshot.rlsAttachments.push({ ...scope, id: 'bind', policyId: 'rls', selector: { type: 'named', resourceId: 'orders' }, scope: { type: 'default' } });
+  if (samples) snapshot.samples.orders = samples; else delete snapshot.samples.orders;
+  assert.deepEqual(validateSnapshot(snapshot), []);
+  return snapshot;
+};
+
+test('u113#10 P3-1 / #12 P2-1: rows that need an observation, or a policy whose status is missing, are undetermined', () => {
+  // A subquery is evaluated only from request observations, so without samples its range is not known.
+  const subquery = 'EXISTS (SELECT 1 FROM retail.products)';
+  const withSubquery = columnsOf(simulate(rlsScenario({ predicate: subquery, referenceTableIds: ['products'], status: 'VALID' }), demoQuery));
+  assert.deepEqual([withSubquery.id.status, withSubquery.id.predicate, withSubquery.id.rowRange], ['allow', subquery, 'uncertain']);
+  // A plain column comparison is known from the scenario.
+  const plain = columnsOf(simulate(rlsScenario({ predicate: "region = 'US'", status: 'VALID' }), demoQuery));
+  assert.deepEqual([plain.id.predicate, plain.id.rowRange], ["region = 'US'", 'known']);
+  // TRUE with a known policy status is the whole table; with the status missing the same text is undetermined.
+  const valid = columnsOf(simulate(rlsScenario({ predicate: 'TRUE', status: 'VALID' }), demoQuery));
+  const missing = columnsOf(simulate(rlsScenario({ predicate: 'TRUE' }), demoQuery));
+  assert.deepEqual([valid.id.predicate, valid.id.rowRange], ['TRUE', 'known']);
+  assert.deepEqual([missing.id.status, missing.id.predicate, missing.id.rowRange], ['allow', 'TRUE', 'uncertain']);
+});
+
+test('u113#10 P2-3: a query says whether its source table was checked through Lake Formation or IAM', () => {
+  assert.equal(simulate(clone(), athena()).operation.sourceAccess, 'lakeFormation');
+  const hybrid = clone();
+  Object.assign(hybrid.resources.find(item => item.id === 'orders'), { registration: 'hybrid', iamAllowedPrincipals: true, storageEncrypted: false, bucketAccount: scope.account });
+  hybrid.locations[0].mode = 'hybrid';
+  hybrid.grants = hybrid.grants.filter(item => !['g-orders-id', 'g-orders-totals'].includes(item.id));
+  hybrid.iam.push({ id: 'read-orders-iam', principalId: 'analyst', action: 's3:GetObject', scope: 'sourceStorage', resource: 'arn:aws:s3:::synthetic-retail/orders/file', status: 'allow' });
+  assert.deepEqual(validateSnapshot(hybrid), []);
+  const operation = simulate(hybrid, athena({ columns: ['id'], sourcePath: 's3://synthetic-retail/orders/file' })).operation;
+  assert.deepEqual([operation.status, operation.steps.find(step => step.id === 'source').status, operation.sourceAccess], ['allow', 'allow', 'iam']);
+  // No resolved table, no access path.
+  const dangling = clone();
+  dangling.resources.push({ ...scope, id: 'dangling', name: 'dangling_orders', type: 'tableLink', parentId: 'default', targetId: 'missing-orders', targetStatus: 'missing' });
+  const unresolved = simulate(dangling, athena({ targetId: 'dangling' })).operation;
+  assert.deepEqual([unresolved.sourcePrincipal.id, Object.hasOwn(unresolved, 'targetId'), Object.hasOwn(unresolved, 'sourceAccess')], ['analyst', false, false]);
+});

@@ -4,17 +4,20 @@ import { normalStatus, stepActors } from './evidence.js';
 import { groupOf } from './question.js';
 import { tableView } from './table-view.js';
 
-const knownOutputs = ['metadata', 'items', 'unresolvedItems', 'vending', 'viewRange', 'credential', 'resultRead', 'sourcePrincipal'];
+const knownOutputs = ['metadata', 'items', 'unresolvedItems', 'vending', 'viewRange', 'credential', 'resultRead', 'sourcePrincipal', 'sourceAccess'];
 const internal = new Set(['status', 'steps', 'evidence', 'targetId', 'source', ...knownOutputs]);
 
-function stepView(step, snapshot) {
+function stepView(step, snapshot, sourcePrincipal) {
   const actors = stepActors(step.evidence, snapshot);
+  // The source step reads as the identity the calculation reports; a grantee group in its evidence is not the reader.
+  const actor = step.id === 'source' && sourcePrincipal ? sourcePrincipal.id ?? undefined
+    // Other steps name an identity only when their own evidence attributes them to exactly one.
+    : actors.length === 1 ? actors[0] : undefined;
   return {
     id: step.id,
     status: normalStatus(step.status),
     evidence: step.evidence ?? [],
-    // Name an identity only when the step's own evidence attributes it to exactly one.
-    actor: actors.length === 1 ? actors[0] : undefined,
+    actor,
     steps: (step.steps ?? []).map(child => stepView(child, snapshot)),
   };
 }
@@ -25,7 +28,7 @@ export function operationView(result, question, snapshot) {
   const type = result.query?.operation?.type ?? question.op.type;
   const group = groupOf(question.op.type) ?? 'other';
   const status = normalStatus(operation.status);
-  const steps = (operation.steps ?? []).map(step => stepView(step, snapshot));
+  const steps = (operation.steps ?? []).map(step => stepView(step, snapshot, operation.sourcePrincipal));
   const counts = { allow: 0, deny: 0, unknown: 0 };
   for (const step of steps) counts[step.status === 'notApplicable' ? 'allow' : step.status]++;
   const view = { type, group, status, steps, counts, evidence: operation.evidence ?? [], targetId: operation.targetId };
@@ -79,20 +82,28 @@ export function operationView(result, question, snapshot) {
 
 /**
  * The request for the source table's data view of a query operation. The identity is the calculation's
- * `sourcePrincipal` and the table its resolved `targetId`; the original request's context is kept.
- * Null when the calculation names no identity, with its reason under `unresolved`.
+ * `sourcePrincipal`, the table its resolved `targetId`, and the original request's context is kept.
+ * Only when the calculation checked the source through Lake Formation (`sourceAccess`): its grants are what the
+ * data view shows. Null otherwise; `sourceUnavailable` says why.
  */
 export function sourceRequest(result) {
   const operation = result?.operation;
   const actor = operation?.sourcePrincipal?.id;
-  if (!actor || !operation.targetId) return null;
+  if (!actor || !operation.targetId || operation.sourceAccess !== 'lakeFormation') return null;
   const { operation: ignored, ...query } = result.query ?? {};
   return { actor, tableId: operation.targetId, query: { ...query, principalId: actor } };
 }
 
-/** Why the calculation could not name the identity that reads the source table, if it says so. */
-export function sourceUnresolved(result) {
-  return result?.operation?.sourcePrincipal?.reason;
+/**
+ * Why a query has no source data view, from the calculation's own fields: no identity (with its reason),
+ * no resolved target (for example a link whose target is missing), or a source checked through IAM.
+ */
+export function sourceUnavailable(result) {
+  const operation = result?.operation;
+  if (!operation?.sourcePrincipal || sourceRequest(result)) return undefined;
+  if (!operation.sourcePrincipal.id) return { kind: 'identity', reason: operation.sourcePrincipal.reason };
+  if (!operation.targetId) return { kind: 'target' };
+  return { kind: operation.sourceAccess === 'iam' ? 'iam' : 'accessUnknown' };
 }
 
 /** The headline message code for an operation answer, covering allow, deny and unknown for every group. */

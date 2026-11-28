@@ -4,8 +4,9 @@
 
 /**
  * `current()` returns the scenario `{ snapshot, version }`; `commit(snapshot)` applies a validated one.
- * `write(make, apply = commit)` runs `make(snapshot)` (usually a worker request) and applies its result.
- * It rejects with `pending` while another write runs, and with `stale` when the scenario changed meanwhile.
+ * `write(make, apply = commit, signal)` runs `make(snapshot, signal)` (usually a worker request) and applies its result.
+ * It rejects with `pending` while another write runs, with `stale` when the scenario changed meanwhile, and with
+ * the signal's reason when the write was cancelled: a cancelled write never applies, even if its reply arrives.
  * `abandon()` releases the lock for a replacement that does not wait: the pending write then ends as stale.
  */
 export function createScenarioWriter({ current, commit, stale, pending }) {
@@ -13,12 +14,14 @@ export function createScenarioWriter({ current, commit, stale, pending }) {
   return {
     pending: () => running !== undefined,
     abandon() { running = undefined; },
-    async write(make, apply = commit) {
+    async write(make, apply = commit, signal) {
       if (running) throw pending;
+      if (signal?.aborted) throw signal.reason;
       const token = running = {};
       const base = current();
       try {
-        const next = await make(base.snapshot);
+        const next = await make(base.snapshot, signal);
+        if (signal?.aborted) throw signal.reason;
         if (current().version !== base.version) throw stale;
         apply(next);
         return next;

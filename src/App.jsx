@@ -16,7 +16,9 @@ const blankSnapshot = () => ({ schemaVersion: 1, resources: [], principals: [], 
 
 export function App({ locale, onLocale }) {
   const { t } = useI18n();
-  const [scenario, setScenario] = useState(() => ({ snapshot: structuredClone(demoSnapshot), version: 1, label: 'example', edited: false }));
+  // `source` says where the scenario came from (the built-in example, a blank one, or a file); `name` is only shown.
+  // Behaviour tied to the built-in example, such as its shortcuts, depends on `source` and never on a file name.
+  const [scenario, setScenario] = useState(() => ({ snapshot: structuredClone(demoSnapshot), version: 1, source: 'example', name: '', edited: false }));
   // The latest scenario, also between a state update and the next render, so pending writes can check its version.
   const latest = useRef(scenario);
   const [writing, setWriting] = useState(false);
@@ -67,9 +69,12 @@ export function App({ locale, onLocale }) {
     window.scrollTo?.(0, 0);
   };
 
-  const updateScenario = (snapshot, label) => {
+  /** An edit keeps the origin and marks the scenario edited; a replacement passes its new origin. */
+  const updateScenario = (snapshot, origin) => {
     const previous = latest.current;
-    latest.current = { snapshot, version: previous.version + 1, label: label ?? previous.label, edited: label === undefined };
+    latest.current = origin
+      ? { snapshot, version: previous.version + 1, source: origin.source, name: origin.name ?? '', edited: false }
+      : { ...previous, snapshot, version: previous.version + 1, edited: true };
     setScenario(latest.current);
   };
 
@@ -84,11 +89,12 @@ export function App({ locale, onLocale }) {
     stale,
   }), []); // eslint-disable-line react-hooks/exhaustive-deps
   /** Resolves to the applied snapshot, or undefined when the reply was dropped; validation errors reject. */
-  const writeScenario = useCallback(async (make, apply) => {
+  const writeScenario = useCallback(async (make, apply, signal) => {
     setWriting(true);
     try {
-      return await writer.write(make, apply);
+      return await writer.write(make, apply, signal);
     } catch (error) {
+      if (signal?.aborted) return undefined; // Cancelled by the user: nothing applies and nothing to report.
       if (error !== stale) throw error;
       setNotice({ issues: issuesOf(error) });
       return undefined;
@@ -105,9 +111,9 @@ export function App({ locale, onLocale }) {
    * and applies only to the version it started from. A snapshot at hand applies at once, and a write still
    * pending then ends as stale. The question always loses its observations, which belonged to the old scenario.
    */
-  const replaceScenario = (make, { label, question, page: nextPage }) => {
+  const replaceScenario = (make, { origin, question, page: nextPage, signal }) => {
     const apply = snapshot => {
-      updateScenario(snapshot, label);
+      updateScenario(snapshot, origin);
       setQuestion(previous => question(previous, snapshot));
       if (nextPage) setPage(nextPage);
     };
@@ -117,7 +123,7 @@ export function App({ locale, onLocale }) {
       apply(make);
       return Promise.resolve(make);
     }
-    return writeScenario(make, apply);
+    return writeScenario(make, apply, signal);
   };
   // Another scenario keeps only the selections whose ids it has; "deleted" is only for edits.
   const anotherScenario = (previous, snapshot) => clearMissing(previous, snapshot);
@@ -125,8 +131,8 @@ export function App({ locale, onLocale }) {
   const askReplace = action => (scenario.edited ? setReplace(() => action) : action());
 
   const menu = {
-    loadExample: () => askReplace(() => replaceScenario(structuredClone(demoSnapshot), { label: 'example', question: () => defaultQuestion(), page: 'ask' })),
-    newBlank: () => askReplace(() => replaceScenario(blankSnapshot(), { label: 'blank', question: anotherScenario, page: 'ask' })),
+    loadExample: () => askReplace(() => replaceScenario(structuredClone(demoSnapshot), { origin: { source: 'example' }, question: () => defaultQuestion(), page: 'ask' })),
+    newBlank: () => askReplace(() => replaceScenario(blankSnapshot(), { origin: { source: 'blank' }, question: anotherScenario, page: 'ask' })),
     importJson: () => askReplace(() => fileInput.current?.click()),
     editJson: () => setJsonOpen(true),
     exportScenario: () => download('lake-formation-scenario.json', new Blob([JSON.stringify(scenario.snapshot, null, 2) + '\n'], { type: 'application/json' })),
@@ -140,7 +146,7 @@ export function App({ locale, onLocale }) {
     if (!file) return;
     // The worker checks the size limit and validates the whole scenario.
     try {
-      if (await replaceScenario(() => requestWork('parse', { file }), { label: file.name, question: anotherScenario, page: 'ask' })) setNotice(undefined);
+      if (await replaceScenario(() => requestWork('parse', { file }), { origin: { source: 'file', name: file.name }, question: anotherScenario, page: 'ask' })) setNotice(undefined);
     } catch (error) {
       setNotice({ issues: issuesOf(error) });
     }
@@ -169,9 +175,10 @@ export function App({ locale, onLocale }) {
         )}
       </main>
       <JsonModal opened={jsonOpen} snapshot={scenario.snapshot} onClose={() => setJsonOpen(false)} writing={writing}
-        onApply={async text => {
+        onApply={async (text, signal) => {
           // An edited whole scenario keeps the selections (deleted ones show as deleted) but not the old observations.
-          if (await replaceScenario(() => requestWork('parse', { text }), { question: dropObservations })) setJsonOpen(false);
+          // Closing the dialog aborts the request, so a cancelled application never applies.
+          if (await replaceScenario((current, abort) => requestWork('parse', { text }, abort), { question: dropObservations, signal })) setJsonOpen(false);
         }} />
       <Modal opened={!!replace} onClose={() => setReplace(undefined)} title={t('app.replace.title')} lockScroll={false}>
         <Text>{t('app.replace.body')}</Text>
@@ -189,15 +196,21 @@ function JsonModal({ opened, snapshot, onClose, onApply, writing }) {
   const { t } = useI18n();
   const [text, setText] = useState('');
   const [issues, setIssues] = useState(undefined);
+  const pending = useRef(undefined);
   useScrollLock(opened);
   useEffect(() => {
     if (opened) { setText(JSON.stringify(snapshot, null, 2)); setIssues(undefined); }
   }, [opened, snapshot]);
+  // Every way of closing the dialog (Cancel, Esc, the close button, the overlay) cancels a pending application.
+  useEffect(() => { if (!opened) pending.current?.abort(); }, [opened]);
   const apply = async () => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
     try {
-      await onApply(text);
+      await onApply(text, controller.signal);
     } catch (error) {
-      setIssues(issuesOf(error));
+      if (!controller.signal.aborted) setIssues(issuesOf(error));
     }
   };
   return (

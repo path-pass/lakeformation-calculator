@@ -5,7 +5,7 @@ import { demoQuery, demoSnapshot } from '../site/demo.mjs';
 import { simulate } from '../site/simulator.mjs';
 import { messages } from '../site/i18n.mjs';
 import { tableView } from '../src/model/table-view.js';
-import { operationView, sourceRequest, sourceUnresolved } from '../src/model/operation-view.js';
+import { operationView, sourceRequest, sourceUnavailable } from '../src/model/operation-view.js';
 import { buildRequest, defaultQuestion, dropObservations, reviseQuestion, targetColumns } from '../src/model/question.js';
 import { draftIssues, draftRecords, emptyDraft, savedProposalDraft } from '../src/model/grant-form.js';
 import { createScenarioWriter } from '../src/model/scenario-writes.js';
@@ -71,7 +71,8 @@ test('#5 P2-3 / #7 P2-2: the source table view uses the identity the calculation
   const glue = opQuestion({ type: 'GlueSparkSelect', requestJson: '{}' });
   const unresolved = simulate(snapshot, buildRequest(glue, snapshot).query);
   assert.equal(sourceRequest(unresolved), null);
-  assert.equal(sourceUnresolved(unresolved).code, 'operation.sourcePrincipalUnresolved');
+  assert.equal(sourceUnavailable(unresolved).kind, 'identity');
+  assert.equal(sourceUnavailable(unresolved).reason.code, 'operation.sourcePrincipalUnresolved');
 });
 
 test('#5 P2-4: a query on a table link offers the columns of the linked table', () => {

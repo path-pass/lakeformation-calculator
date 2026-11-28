@@ -163,6 +163,8 @@ export function buildRequest(question, snapshot) {
   const { type } = question.op;
   const spec = operationSpec[type] ?? operationSpec.custom;
   const extra = readRequestJson(question.op.requestJson);
+  // Observations dropped while the draft could not be read stay dropped once it can.
+  if (question.op.observationsDropped) stripObservations(extra);
   const apiType = spec.apiFromJson ? extra.operation.type : type;
   if (typeof apiType !== 'string' || !apiName.test(apiType)) throw new DiagnosticError(msg('app.ask.apiNameMissing'));
   const operation = { type: apiType, ...extra.operation, type: apiType };
@@ -185,41 +187,60 @@ export function buildRequest(question, snapshot) {
 }
 
 function slotKeys(spec) {
+  const databaseTarget = spec.target?.every(type => ['database', 'databaseLink'].includes(type));
   return [
-    // targetIds is the batch form the calculation reads before targetId, so a single-target slot removes it too.
-    ...(spec.target ? ['targetId', 'targetIds'] : []), ...(spec.columns ? ['columns'] : []), ...(spec.path ? ['path'] : []),
+    // targetIds is the batch form the calculation reads before targetId, so a single-target slot removes it too;
+    // a database slot also owns databaseId, and an S3 path slot owns the object ARN checked for that path.
+    ...(spec.target ? ['targetId', 'targetIds'] : []), ...(databaseTarget ? ['databaseId'] : []),
+    ...(spec.columns ? ['columns'] : []), ...(spec.path ? ['path', 'objectArn'] : []),
     ...(spec.shareType ? ['resourceShareType', 'catalogId'] : []),
   ];
 }
 
-/** The request JSON without observed evidence, which belongs to the request it was recorded for. Unparsable text is kept. */
-export function withoutObservations(text) {
+/**
+ * Request fields that record what was observed for one request in one scenario. They never carry over to
+ * another identity, target or scenario. Ordinary parameters such as context.attributes stay.
+ */
+export const observationFields = { operation: ['evidence'], context: ['predicateResults', 'attachmentMatches'] };
+
+function stripObservations(request) {
+  let found = false;
+  for (const [part, keys] of Object.entries(observationFields)) {
+    const value = request?.[part];
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    for (const key of keys) if (Object.hasOwn(value, key)) { delete value[key]; found = true; }
+  }
+  return found;
+}
+
+/**
+ * The question without observations. A draft that cannot be read yet keeps its text and is marked, so the
+ * observations are removed as soon as it can be read and never reach a calculation before that.
+ */
+export function dropObservations(question) {
   let value;
-  try { value = JSON.parse(text); } catch { return text; }
-  if (!value?.operation || typeof value.operation !== 'object' || !Object.hasOwn(value.operation, 'evidence')) return text;
-  delete value.operation.evidence;
-  return JSON.stringify(value, null, 2);
+  try { value = JSON.parse(question.op.requestJson); } catch {
+    return { ...question, op: { ...question.op, observationsDropped: true } };
+  }
+  const changed = stripObservations(value);
+  const { observationsDropped, ...op } = question.op;
+  return { ...question, op: { ...op, requestJson: changed ? JSON.stringify(value, null, 2) : question.op.requestJson } };
 }
 
 const scopeFields = [question => question.principalId, question => question.op.targetId, question => JSON.stringify(question.op.columns ?? []),
   question => question.op.path, question => question.op.shareType];
 
-/** The question without observed evidence, for a scenario it was not recorded in. */
-export function dropObservations(question) {
-  return { ...question, op: { ...question.op, requestJson: withoutObservations(question.op.requestJson) } };
-}
-
 /**
- * A question after an edit of its slots. As in the earlier interface, observations are dropped when a selector
- * they depend on changes, and a different operation starts from an empty request.
+ * A question after an edit. As in the earlier interface, observations are dropped when a selector they depend
+ * on changes, and a different operation starts from an empty request. A draft marked by dropObservations is
+ * cleaned as soon as it reads as JSON.
  */
 export function reviseQuestion(previous, next) {
   if (next.op.type !== previous.op.type) {
-    return { ...next, op: { ...next.op, requestJson: next.op.type === 'custom' ? emptyCustomJson : emptyRequestJson } };
+    const { observationsDropped, ...op } = next.op;
+    return { ...next, op: { ...op, requestJson: next.op.type === 'custom' ? emptyCustomJson : emptyRequestJson } };
   }
-  if (scopeFields.some(field => field(previous) !== field(next))) {
-    return { ...next, op: { ...next.op, requestJson: withoutObservations(next.op.requestJson) } };
-  }
+  if (next.op.observationsDropped || scopeFields.some(field => field(previous) !== field(next))) return dropObservations(next);
   return next;
 }
 

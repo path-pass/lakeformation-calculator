@@ -6,7 +6,7 @@ import { useI18n } from '../i18n.jsx';
 import { requestWork, issuesOf } from '../work.js';
 import { tableView } from '../model/table-view.js';
 import { overview } from '../model/overview.js';
-import { operationView, headlineCode, sourceRequest, sourceUnresolved } from '../model/operation-view.js';
+import { operationView, headlineCode, sourceRequest, sourceUnavailable } from '../model/operation-view.js';
 import { operationSpec } from '../model/question.js';
 import { Dot, EvidenceList, Issues, StatusBadge, StatusMark, Term, principalLabel, resourceLabel } from './common.jsx';
 
@@ -157,7 +157,9 @@ export function TableAnswer({ result, tableId, principalId, snapshot, onEditScen
   const summary = [];
   if (view.counts.total) summary.push(t('app.data.sum.visible', { visible: view.counts.visible, total: view.counts.total }));
   for (const column of view.limited) {
-    summary.push(t(column.scope.kind === 'someRowsUnknown' ? 'app.data.sum.limitedUnknown' : 'app.data.sum.limited', { column: column.name, predicate: column.predicate }));
+    summary.push(column.scope.kind === 'someRowsUnknown' && !column.scope.predicate
+      ? t('app.data.sum.rowsUnknown', { column: column.name })
+      : t(column.scope.kind === 'someRowsUnknown' ? 'app.data.sum.limitedUnknown' : 'app.data.sum.limited', { column: column.name, predicate: column.predicate }));
   }
   if (view.hidden.length) summary.push(t('app.data.sum.hidden', { columns: names(view.hidden) }));
   if (view.unknown.length) summary.push(t('app.data.sum.unknown', { columns: names(view.unknown) }));
@@ -189,7 +191,7 @@ function columnHeader(column, t) {
   const scope = column.scope;
   if (scope.kind === 'allRows') return <span className="cs s-allow">{t('app.grid.allRows')}</span>;
   if (scope.kind === 'someRows') return <span className="cs s-partial">{t('app.grid.someRows')} <code>{scope.predicate}</code></span>;
-  if (scope.kind === 'someRowsUnknown') return <span className="cs s-partial">{t('app.grid.someRowsUnknown')} <code>{scope.predicate}</code></span>;
+  if (scope.kind === 'someRowsUnknown') return <span className="cs s-partial">{t('app.grid.someRowsUnknown')}{scope.predicate && <> <code>{scope.predicate}</code></>}</span>;
   if (scope.kind === 'hidden') return <span className="cs s-deny">{t('app.grid.hidden')}</span>;
   return <span className="cs s-unknown">{t('app.grid.unknown')}</span>;
 }
@@ -345,7 +347,7 @@ function StepRow({ step, snapshot, open }) {
 }
 
 function OperationAnswer({ result, question, snapshot, source, onSource }) {
-  const { t, tm } = useI18n();
+  const { t } = useI18n();
   const view = operationView(result, question, snapshot);
   if (!view) return null;
   const target = view.targetId ?? question.op.targetId;
@@ -379,9 +381,7 @@ function OperationAnswer({ result, question, snapshot, source, onSource }) {
           <Button variant="subtle" size="compact-sm" onClick={onSource}>{t('app.op.sourceOpen')}</Button>
         </div>
       )}
-      {question.kind === 'op' && operationSpec[question.op.type]?.columns && !source && (
-        <Text size="sm" c="dimmed" mt="md">{t('app.op.sourceActorUnknown')}{sourceUnresolved(result) && <> {tm(sourceUnresolved(result))}</>}</Text>
-      )}
+      {question.kind === 'op' && operationSpec[question.op.type]?.columns && <SourceUnavailable result={result} view={view} snapshot={snapshot} />}
       {view.list && (
         <div className="outbox">
           <h4>{t('app.op.listTitle')}</h4>
@@ -419,6 +419,24 @@ function OperationAnswer({ result, question, snapshot, source, onSource }) {
         </ol>
       </div>
     </section>
+  );
+}
+
+/** Why the source table's data view is not offered, in the calculation's terms. */
+function SourceUnavailable({ result, view, snapshot }) {
+  const { t, tm } = useI18n();
+  const why = sourceUnavailable(result);
+  if (!why) return null;
+  const table = resourceLabel(snapshot, result.operation.targetId ?? result.query?.operation?.targetId);
+  const step = view.steps.find(item => item.id === 'source');
+  return (
+    <div className="see">
+      {why.kind === 'identity' && <span>{t('app.op.sourceActorUnknown')}{why.reason && <> {tm(why.reason)}</>}</span>}
+      {why.kind === 'target' && <span>{t('app.op.sourceTargetUnresolved', { table })}</span>}
+      {why.kind === 'iam' && <span>{t('app.op.sourceIam', { table })}</span>}
+      {why.kind === 'accessUnknown' && <span>{t('app.op.sourceAccessUnknown', { table })}</span>}
+      {['iam', 'accessUnknown'].includes(why.kind) && step && <StatusBadge status={step.status} label={t('ui.step.source') + ' · ' + t('app.status.' + step.status)} />}
+    </div>
   );
 }
 
