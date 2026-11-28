@@ -1,4 +1,8 @@
 import { validatePredicate } from './rows.mjs'
+import { isLfTagValue, isTagExpression, savedExpression } from './lf-tag-input.mjs'
+import { lookupRequestAttribute } from './request-attributes.mjs'
+import { coversS3Path, deletedGlueObject, evaluateShare, locationPath, registrationFor, s3Path, shareResourceIds } from './resource-facts.mjs'
+import { evidenceId, recordIds } from './evidence.mjs'
 
 const docs = 'https://docs.aws.amazon.com/lake-formation/latest/dg/'
 const sources = {
@@ -40,7 +44,6 @@ const dataTypes = ['table', 'view']
 const mutations = ['ALTER', 'DROP', 'DELETE', 'INSERT']
 const iamTypes = ['iamUser', 'iamRole', 'iamSession']
 const aggregateTypes = ['account', 'organization', 'ou']
-const all = ['ALL', 'SUPER']
 const known = status => ({ status, evidence: [] })
 const mapById = (records = []) => new Map(records.map(record => [record.id, record]))
 const unique = items => [...new Set(items)]
@@ -53,10 +56,10 @@ function includePrincipal(principals, principal) {
 }
 
 function result(status, rule, message, records = [], details = {}) {
-  const ids = unique(records.filter(Boolean))
+  const ids = recordIds(records)
   return {
     status,
-    evidence: [{ id: [rule, status, ...ids, message].join('|'), rule, message, records: ids, sources: [{ url: docs + sources[rule] }], ...details }],
+    evidence: [{ id: evidenceId(rule, ids, status, message, details.kind, details.sources), rule, message, records: ids, sources: [{ url: docs + sources[rule] }], ...details }],
   }
 }
 
@@ -98,10 +101,21 @@ function contextFor(snapshot) {
       })
     }
   }
+  const sharedResources = new Map()
+  const unscopedShares = new Map()
+  for (const share of snapshot.shares ?? []) {
+    const ids = shareResourceIds(share)
+    const index = ids.length ? sharedResources : unscopedShares
+    for (const id of ids.length ? ids : [share.consumerAccount ?? share.recipientAccount]) {
+      if (!index.has(id)) index.set(id, [])
+      index.get(id).push(share)
+    }
+  }
   return {
     snapshot, resources, principals, grants: mapById(snapshot.grants),
     filters: mapById(snapshot.filters), expressions: mapById(snapshot.expressions), shares: mapById(snapshot.shares),
-    ancestors: new Map(), tags: new Map(), compatibility: new Map(), regions: new Map(),
+    ancestors: new Map(), tags: new Map(), compatibility: new Map(), regions: new Map(), registrations: new Map(), deleted: new Map(),
+    sharedResources, unscopedShares,
   }
 }
 
@@ -123,13 +137,14 @@ function ancestors(ctx, resource) {
   return chain
 }
 
-function catalogId(resource) {
+function catalogId(ctx, resource) {
   return resource.type === 'catalog' ? resource.id : resource.catalogId
+    ?? ancestors(ctx, resource).find(ancestor => ancestor.type === 'catalog')?.id
 }
 
 function inactive(ctx, resource) {
-  return [resource, ...ancestors(ctx, resource)].find(item => item.deleted === true || item.mappingDeleted === true
-    || [item.lifecycle, item.status, item.mappingStatus].some(state => ['deleted', 'missing'].includes(state)))
+  if (!ctx.deleted.has(resource.id)) ctx.deleted.set(resource.id, deletedGlueObject(ctx.snapshot, resource, ctx.resources))
+  return ctx.deleted.get(resource.id)
 }
 
 function isDatashare(ctx, resource) {
@@ -144,13 +159,14 @@ function knownRegions(ctx, account) {
 }
 
 const normalizeTags = tags => Object.fromEntries(Object.entries(tags ?? {}).map(([key, value]) => [
-  key.toLowerCase(), (Array.isArray(value) ? value : [value]).map(item => String(item).toLowerCase()),
+  key.toLowerCase(), isLfTagValue(value) ? (Array.isArray(value) ? value : [value]).map(item => item.toLowerCase()) : undefined,
 ]))
 
 export function matchesTags(expression, tags) {
+  if (!isTagExpression(expression)) return false
   const normalized = normalizeTags(tags)
-  return !!expression && Object.entries(normalizeTags(expression)).every(([key, candidates]) => (
-    Object.hasOwn(normalized, key) && (candidates.includes('*') || normalized[key].some(value => candidates.includes(value)))
+  return Object.entries(normalizeTags(expression)).every(([key, candidates]) => (
+    Object.hasOwn(normalized, key) && normalized[key]?.some(value => candidates.includes('*') || candidates.includes(value))
   ))
 }
 
@@ -173,15 +189,16 @@ function tagsFor(ctx, resource) {
 
 function expressionFor(ctx, selector) {
   const saved = ctx.expressions.get(selector?.expressionId) ?? ctx.resources.get(selector?.expressionId)
-  return selector?.expression ?? saved?.expression ?? saved?.tags ?? saved?.body
+  const expression = selector?.expression ?? savedExpression(saved)
+  return isTagExpression(expression) ? expression : undefined
 }
 
-function withinLocation(parent, child) {
-  const prefix = (parent.prefix ?? parent.path ?? parent.s3Uri ?? parent.name)?.replace(/\/+$/, '')
-  const path = (child.prefix ?? child.path ?? child.s3Uri ?? child.name)?.replace(/\/+$/, '')
+function withinLocation(ctx, parent, child) {
+  const prefix = locationPath(parent) ?? s3Path(parent.name)
+  const path = locationPath(child) ?? s3Path(child.name)
   return parent.type === 'location' && child.type === 'location' && parent.account === child.account
-    && parent.region === child.region && catalogId(parent) === catalogId(child)
-    && Boolean(prefix && path && (prefix === path || path.startsWith(prefix + '/')))
+    && parent.region === child.region && catalogId(ctx, parent) === catalogId(ctx, child)
+    && coversS3Path(prefix, path)
 }
 
 function scopeMatch(ctx, selector, resource, grant) {
@@ -190,18 +207,18 @@ function scopeMatch(ctx, selector, resource, grant) {
   const matched = { decision: known('allow'), columns: names, predicates: [], partial: false }
   if (selector.type === 'named') {
     const target = ctx.resources.get(selector.resourceId)
-    if (selector.resourceId === resource.id || target && withinLocation(target, resource)) return matched
+    if (selector.resourceId === resource.id || target && withinLocation(ctx, target, resource)) return matched
     if (target?.type !== 'catalog' || !actions(grant?.permissions).includes('SUPER_USER')) return null
     if (resource.account === target.account && resource.region === target.region && ['catalog', 'database', 'table', 'view'].includes(resource.type)
       && ancestors(ctx, resource).some(parent => parent.id === target.id)) return { ...matched, inheritedSuper: true }
     return null
   }
   if (selector.type === 'allTables') return resource.type === 'table' && resource.parentId === selector.databaseId ? matched : null
-  if (selector.type === 'anyTable') return resource.type === 'table' && catalogId(resource) === selector.catalogId ? matched : null
+  if (selector.type === 'anyTable') return resource.type === 'table' && catalogId(ctx, resource) === selector.catalogId ? matched : null
   if (selector.type !== 'tagPolicy' || resource.type !== (selector.resourceType ?? 'table')) return null
   const definition = ctx.expressions.get(selector.expressionId) ?? ctx.resources.get(selector.expressionId)
   const anchor = ctx.resources.get(selector.catalogId ?? definition?.catalogId)
-  if ((selector.catalogId ?? definition?.catalogId) && (selector.catalogId ?? definition?.catalogId) !== catalogId(resource)) return null
+  if ((selector.catalogId ?? definition?.catalogId) && (selector.catalogId ?? definition?.catalogId) !== catalogId(ctx, resource)) return null
   if (anchor && (anchor.account !== resource.account || anchor.region !== resource.region)) return null
   const account = grant?.account ?? grant?.producerAccount ?? ctx.shares.get(grant?.shareId)?.producerAccount ?? anchor?.account ?? ctx.principals.get(grant?.grantorId)?.account ?? ctx.principals.get(grant?.principalId)?.account
   const region = grant?.region ?? anchor?.region ?? definition?.region
@@ -209,7 +226,11 @@ function scopeMatch(ctx, selector, resource, grant) {
   const expression = expressionFor(ctx, selector)
   const { tags, columnTags, tagRecords } = tagsFor(ctx, resource)
   const ids = [grant?.id, resource.id, selector.expressionId, ...tagRecords]
-  if (!expression || account === undefined) return { ...matched, decision: result('unknown', 'R2', '未采集 LF-Tag 表达式正文或其所属账号。', ids) }
+  if (!expression || account === undefined) return { ...matched, decision: result('unknown', 'R2', '未采集有效的 LF-Tag 表达式正文或其所属账号。', ids) }
+  const keys = Object.keys(normalizeTags(expression))
+  if ([tags, ...Object.values(columnTags)].some(assignments => keys.some(key => Object.hasOwn(assignments, key) && assignments[key] === undefined))) {
+    return { ...matched, decision: result('unknown', 'R2', '表达式引用了不合法的 LF-Tag 赋值。', ids, { kind: 'inputConflict' }) }
+  }
   const tableMatched = matchesTags(expression, tags)
   const columns = resource.type === 'table' ? names.filter(name => matchesTags(expression, columnTags[name])) : names
   if (!tableMatched && !columns.length) {
@@ -229,11 +250,11 @@ function conditionMatch(condition, principal, query, rule, ids) {
   if (!condition) return known('allow')
   if (principal.type === 'identityCenter') return result('deny', rule, 'Identity Center 主体不适用 LF ABAC 属性。', ids)
   if (condition.status && ['allow', 'deny', 'unknown'].includes(condition.status)) return result(condition.status, rule, '使用该请求的条件判断证据。', ids)
-  const attrs = query.context?.attributes?.iam ?? query.context?.attributes ?? principal.sessionTags ?? principal.tags
-  if (!condition.tags || attrs == null || typeof attrs !== 'object') return result('unknown', rule, '属性条件或请求标签未采集。', ids)
+  if (!condition.tags || !Object.keys(condition.tags).length) return result('unknown', rule, '属性条件未采集。', ids)
   const checks = Object.entries(condition.tags).map(([key, values]) => {
-    const actual = Object.hasOwn(attrs, key) ? attrs[key] : query.context?.attributesComplete === false ? undefined : null
-    const status = actual === undefined ? 'unknown' : [actual].flat().some(value => values.includes(value)) ? 'allow' : 'deny'
+    const { status: fact, value } = lookupRequestAttribute(principal, query.context, key)
+    const status = fact === 'uncollected' || !Array.isArray(values) || !values.every(item => typeof item === 'string') ? 'unknown'
+      : fact === 'available' && typeof value === 'string' && values.includes(value) ? 'allow' : 'deny'
     return result(status, rule, '按实际 IAM 主体或会话属性检查 ' + key + '。', ids)
   })
   return every(...checks)
@@ -305,7 +326,23 @@ function columnScope(selection, resource, ids) {
   return { columns: selected, partial: selected.length !== names.length, decision: result('allow', 'R4', '按列包含或排除清单确定可见范围。', ids) }
 }
 
-function sharing(ctx, grant, resource, recipient, actor, action, proposed = false) {
+function resourceShareChecks(ctx, resource) {
+  const keyKind = resource.encryption?.kind ?? resource.encryption?.type
+  if (['awsGlue', 'awsManaged'].includes(keyKind)) return result('deny', 'R6', '该对象仍由 Glue 服务管理密钥加密，无法跨账号共享。', [resource.id], {
+    sources: [{ url: docs + 'cross-account-prereqs.html' }, { url: 'https://docs.aws.amazon.com/glue/latest/dg/encrypt-glue-data-catalog.html' }],
+  })
+  const registration = resourceRegistration(ctx, resource)
+  const compatible = compatibility(ctx, resource, [...ctx.grants.values()])
+  if (compatible.status === 'allow') {
+    if (registration.mode === 'lf') return result('deny', 'R7', '普通 LF 注册的资源必须撤销 IAMAllowedPrincipals 方可跨账号共享。', [resource.id], {
+      sources: [{ url: docs + 'cross-account-prereqs.html' }],
+    })
+    if (registration.conflict) return { status: 'unknown', evidence: registration.evidence }
+  }
+  return known('allow')
+}
+
+function sharing(ctx, grant, resource, recipient, action, proposed = false, consumerAccount) {
   const record = ctx.shares.get(grant.shareId)
   const ids = [grant.id, resource.id, record?.id]
   const account = recipient?.account ?? (/^\d{12}$/.test(grant.principalId) ? grant.principalId : undefined)
@@ -328,24 +365,19 @@ function sharing(ctx, grant, resource, recipient, actor, action, proposed = fals
     if (!aggregate && !grant.upstreamId) return result('deny', 'R6', '跨账号位置权限须由接收账号转授。', ids)
     return result('allow', 'R6', '位置授权按注册者的 Catalog 匹配，无须 RAM。', ids)
   }
-  const keyKind = resource.encryption?.kind ?? resource.encryption?.type
-  if (['awsGlue', 'awsManaged'].includes(keyKind)) return result('deny', 'R6', '该对象仍由 Glue 服务管理密钥加密，无法跨账号共享。', ids, {
-    sources: [{ url: docs + 'cross-account-prereqs.html' }, { url: 'https://docs.aws.amazon.com/glue/latest/dg/encrypt-glue-data-catalog.html' }],
-  })
-  if (resourceRegistration(ctx, resource) === 'lf' && compatibility(ctx, resource, [...ctx.grants.values()]).status === 'allow') {
-    return result('deny', 'R7', '普通 LF 注册的资源必须撤销 IAMAllowedPrincipals 方可跨账号共享。', ids, { sources: [{ url: docs + 'cross-account-prereqs.html' }] })
-  }
-  if (!proposed && record && ['pending', 'revoked', 'rejected', 'expired', 'unavailable', 'deleted'].includes(record.status)) {
-    return result('deny', 'R6', '共享未激活、未接受或已撤销。', ids)
+  const prerequisite = resourceShareChecks(ctx, resource)
+  if (prerequisite.status === 'deny') return prerequisite
+  const aggregateOrg = ['ou', 'organization'].includes(recipient?.type)
+  const associated = grant.selector?.type === 'named' && grant.selector.resourceId === resource.id && grant.effective !== false && !grant.revoked
+  const actualShare = record && evaluateShare(record, resource, aggregateOrg ? consumerAccount : account, { associated })
+  if (!proposed && actualShare?.status === 'deny') {
+    return actualShare
   }
   if (resource.type === 'udf' && grant.mechanism === 'ram') {
     return result('deny', 'R6', 'Governed UDF 不支持经 RAM 跨账号共享。', ids, { sources: udfSources })
   }
-  if (grant.upstreamId) return known('allow')
+  if (grant.upstreamId) return !proposed && actualShare ? every(prerequisite, actualShare) : prerequisite
   if (!aggregate && proposed && grantsOption(grant, action)) return result('deny', 'R6', '直接授给外部主体的权限不能带 grant option。', ids)
-  if (!proposed && record && (record.producerAccount && record.producerAccount !== resource.account
-    || record.consumerAccount && account && record.consumerAccount !== account && !['ou', 'organization'].includes(recipient?.type)
-    || record.region && record.region !== resource.region)) return result('deny', 'R6', '共享记录的双方账号或区域与授权不一致。', ids)
   if (resource.type === 'udf' && !grant.upstreamId) {
     const modes = unique([grant.mechanism, record?.mechanism].filter(Boolean))
     if (modes.length === 1 && modes[0] === 'ram') {
@@ -355,19 +387,12 @@ function sharing(ctx, grant, resource, recipient, actor, action, proposed = fals
     if (!observedEmr || action !== 'EXECUTE') {
       return result('unknown', 'R6', '未确认 governed UDF 的跨账号 EMR EXECUTE 授权路径。', ids, { sources: udfSources })
     }
-    if (!record) return result('allow', 'R6', '已观测 EMR 跨账号 UDF EXECUTE 授权，作业前提需另行检查。', ids, { sources: udfSources })
+    if (!record) return every(prerequisite, result('allow', 'R6', '已观测 EMR 跨账号 UDF EXECUTE 授权，作业前提需另行检查。', ids, { sources: udfSources }))
   }
-  if (proposed) return known('allow')
-  if (record) {
-    const available = ['accepted', 'active', 'available'].includes(record.status) || record.available === true
-      || record.invitationRequired === false && record.organizationEnabled === true
-    if (record.glueShareResource === false || record.enableHybrid === false || record.available === false) return result('deny', 'R6', '该共享所需的 Glue 或 RAM 前提未满足。', ids)
-    if ((record.requiresGlueShareResource && record.glueShareResource !== true) || (record.mixedGlueRam && record.enableHybrid !== true)) {
-      return result('unknown', 'R6', '未采集同用 Glue 资源策略与 RAM 所需的配置。', ids)
-    }
-    if (available || grant.effective === true && record.status !== 'unknown') return result('allow', 'R6', '历史共享仍可用，使用其既有传输和授权。', ids)
-  } else if (grant.effective === true && !grant.shareId) {
-    return result('allow', 'R6', '该跨账号授权已观测生效。', ids)
+  if (proposed) return prerequisite
+  if (actualShare) return every(prerequisite, actualShare)
+  if (grant.effective === true && !grant.shareId) {
+    return every(prerequisite, result('allow', 'R6', '该跨账号授权已观测生效。', ids))
   }
   const missing = !record && completeness(ctx.snapshot, 'shares', resource) === 'complete'
   return result(missing ? 'deny' : 'unknown', 'R6', missing ? '完整共享集合中未找到适用共享。' : '共享可用性或接受状态未采集。', ids)
@@ -406,7 +431,7 @@ function selectScope(ctx, grant, resource, matched) {
   return { ...matched, columns, predicates, partial, selection, decision: every(...checks) }
 }
 
-function grantScope(ctx, grant, resource, action, seen = new Set()) {
+function grantScope(ctx, grant, resource, action, consumerAccount, seen = new Set()) {
   const match = scopeMatch(ctx, grant.selector, resource, grant)
   if (!match) return null
   const ids = [grant.id, grant.upstreamId, resource.id]
@@ -429,8 +454,14 @@ function grantScope(ctx, grant, resource, action, seen = new Set()) {
   const recipient = ctx.principals.get(grant.principalId)
   const issuer = ctx.principals.get(grant.grantorId)
   const active = result(grant.revoked || grant.effective === false || inactive(ctx, resource) ? 'deny' : 'allow', 'R1', '检查命名对象或选择器及授权是否仍生效。', ids)
-  const shared = sharing(ctx, grant, resource, recipient, issuer, raw.includes('ALL') && resource.type === 'database' ? 'ALL' : action)
-  let decision = every(scope.decision, active, shared)
+  const limited = grant.columns || grant.filterId
+  const valid = limited && (grant.selector.type !== 'named' || raw.some(permission => permission !== 'SELECT'))
+    ? result('deny', 'R4', '列或数据过滤器选择器仅用于命名表 SELECT。', ids) : known('allow')
+  const shared = sharing(ctx, grant, resource, recipient, raw.includes('ALL') && resource.type === 'database' ? 'ALL' : action, false, consumerAccount)
+  let decision = every(scope.decision, active, shared, valid)
+  let share = grant.shareId && action !== 'DATA_LOCATION_ACCESS' ? every(match.decision, active, shared, valid) : undefined
+  let associatedShareIds = share?.status === 'allow' && ctx.shares.has(grant.shareId) && !grant.upstreamId
+    && grant.selector.type === 'named' && grant.selector.resourceId === resource.id ? [grant.shareId] : []
   let option = grantsOption(grant, action) || match.inheritedSuper || raw.includes('SUPER_USER') && ['CREATE_DATABASE', 'DESCRIBE'].includes(action)
   const recipientAccount = recipient?.account ?? (/^\d{12}$/.test(grant.principalId) ? grant.principalId : undefined)
   const direct = recipientAccount && recipientAccount !== resource.account && !aggregateTypes.includes(recipient?.type) && !/^\d{12}$/.test(grant.principalId) && !grant.upstreamId
@@ -443,17 +474,21 @@ function grantScope(ctx, grant, resource, action, seen = new Set()) {
     } else if (seen.has(grant.id)) {
       decision = every(decision, result('unknown', 'R6', '上游授权形成循环引用。', ids, { kind: 'inputConflict' }))
     } else {
-      const upper = grantScope(ctx, upstream, resource, action, new Set([...seen, grant.id]))
+      const upper = grantScope(ctx, upstream, resource, action, consumerAccount, new Set([...seen, grant.id]))
       const parentRecipient = ctx.principals.get(upstream.principalId)
-      const consumerAccount = recipientAccount ?? issuer?.account
-      const member = consumerAccount && (!issuer || issuer.account === consumerAccount)
-        && principalMatch(ctx, upstream, { ...issuer, account: consumerAccount, id: issuer?.id }, resource, {})
-      const lineage = consumerAccount && member
-        && (parentRecipient?.type !== 'account' || parentRecipient.account === consumerAccount)
+      const receivingAccount = recipientAccount ?? issuer?.account
+      const member = receivingAccount && (!issuer || issuer.account === receivingAccount)
+        && principalMatch(ctx, upstream, { ...issuer, account: receivingAccount, id: issuer?.id }, resource, {})
+      const lineage = receivingAccount && member
+        && (parentRecipient?.type !== 'account' || parentRecipient.account === receivingAccount)
       const delegated = upper && lineage && !aggregateTypes.includes(recipient?.type) && grant.principalId !== 'IAMAllowedPrincipals'
         ? every(member, upper.decision, upstream.effective === true && upper.option && !upper.selection?.exclude ? known('allow') : grantOptionDecision(upstream, upper, resource, action))
-        : result(upper && !consumerAccount ? 'unknown' : 'deny', 'R6', '上游授权不覆盖该资源、权限或消费账号主体。', ids)
+        : result(upper && !receivingAccount ? 'unknown' : 'deny', 'R6', '上游授权不覆盖该资源、权限或消费账号主体。', ids)
       decision = every(decision, delegated)
+      if (upper?.share) {
+        share = every(share ?? known('allow'), match.decision, active, valid, upper.share, delegated)
+        associatedShareIds = upper.associatedShareIds
+      }
       if (upper && action === 'SELECT') {
         scope = {
           ...scope, columns: intersection(scope.columns, upper.columns), predicates: [...upper.predicates, ...scope.predicates],
@@ -468,7 +503,7 @@ function grantScope(ctx, grant, resource, action, seen = new Set()) {
   if (action === 'SELECT' && grant.upstreamId && scope.partial && scope.predicates.length && isDatashare(ctx, resource)) {
     decision = every(decision, result('deny', 'R4', '联邦 datashare 不支持合并后的单元格过滤。', ids, { sources: [datashareSource] }))
   }
-  return { ...scope, decision, option, grant, action, super: action === 'SELECT' && !scope.partial && !scope.predicates.length && (raw.includes('ALL') || match.inheritedSuper) }
+  return { ...scope, decision, option, grant, action, share, associatedShareIds, super: action === 'SELECT' && !scope.partial && !scope.predicates.length && (raw.includes('ALL') || match.inheritedSuper) }
 }
 
 function grantOptionDecision(grant, scope, resource, action) {
@@ -491,21 +526,35 @@ function issuedFirst(a, b) {
   return first < second
 }
 
-function namedConflicts(resource, paths) {
-  const applicable = paths.filter(path => path.grant?.selector.type === 'named' && path.decision.status !== 'deny')
-  for (const path of applicable) {
-    const select = path.action === 'SELECT' && path.partial
-    if (!select && ![...mutations, 'DESCRIBE'].includes(path.action)) continue
-    const conflicts = applicable.filter(other => other !== path && other.grant.principalId === path.grant.principalId
-      && (select ? [...mutations, 'DESCRIBE'].includes(other.action) : other.action === 'SELECT' && other.partial))
-    for (const other of conflicts) {
-      if (path.grant.effective === true && other.grant.effective === true) continue
-      const first = issuedFirst(path.grant, other.grant)
-      if (first === true) continue
-      const status = first === false && other.decision.status === 'allow' ? 'deny' : 'unknown'
-      path.conflict = every(path.conflict ?? known('allow'), result(status, 'R4', '命名部分列 SELECT 与整表 DESCRIBE 或表修改权限不兼容。', [resource.id, path.grant.id, other.grant.id], {
+function tablePermissionConflicts(ctx, resource, paths) {
+  if (resource.type !== 'table') return
+  const applicable = paths.filter(path => path.grant && path.decision.status !== 'deny')
+  const recipient = path => ctx.principals.get(path.grant.principalId)?.id ?? path.grant.principalId
+  const partialSelect = path => path.action === 'SELECT' && path.partial && path.grant.selector.type === 'named'
+  const blocks = path => mutations.includes(path.action) || path.action === 'DESCRIBE' && !path.partial
+  const groups = Map.groupBy(applicable, recipient)
+  for (const [subject, options] of groups) {
+    const selections = options.filter(partialSelect)
+    const blockers = options.filter(blocks)
+    for (const path of options) {
+      const select = partialSelect(path)
+      if (path.grant.effective === true || (!select && !blocks(path))) continue
+      const conflicts = select ? blockers : selections
+      let witness
+      let status = 'unknown'
+      for (const other of conflicts) {
+        const first = issuedFirst(path.grant, other.grant)
+        if (first === true) continue
+        witness ??= other
+        if (first === false && other.decision.status === 'allow') {
+          witness = other
+          status = 'deny'
+          break
+        }
+      }
+      if (witness) path.conflict = result(status, 'R4', '命名部分列 SELECT 与整表 DESCRIBE 或表修改权限不兼容。', [resource.id, subject, path.grant.id, witness.grant.id], {
         kind: status === 'unknown' ? 'inputConflict' : undefined,
-      }))
+      })
     }
   }
 }
@@ -529,8 +578,8 @@ function creationLineage(ctx, resource) {
 }
 
 function resourceRegistration(ctx, resource) {
-  const location = ctx.resources.get(resource.locationId)
-  return resource.registration ?? location?.registration ?? 'unknown'
+  if (!ctx.registrations.has(resource.id)) ctx.registrations.set(resource.id, registrationFor(ctx.snapshot, resource))
+  return ctx.registrations.get(resource.id)
 }
 
 function compatibility(ctx, resource, grants) {
@@ -560,7 +609,8 @@ function hybridFor(ctx, resource, principal, query, grants) {
   const iamAllowed = compatibility(ctx, resource, grants)
   const optIns = ctx.snapshot.optIns ?? []
   const opts = optIns.map(opt => {
-    if (opt.effective === false || opt.revoked || !scopeMatch(ctx, opt.selector, resource, opt)) return null
+    const scope = scopeMatch(ctx, opt.selector, resource, opt)
+    if (opt.effective === false || opt.revoked || !scope) return null
     const ids = [opt.id, principal.id, resource.id]
     const identity = principalMatch(ctx, opt, principal, resource, query, true)
     if (!identity) return null
@@ -574,26 +624,27 @@ function hybridFor(ctx, resource, principal, query, grants) {
         && candidate.selector?.type === 'named' && candidate.selector.resourceId === resource.parentId)
       if (!hasDatabaseOptIn) return result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', '跨账号 All Tables 需要对应库的 opt-in。', ids)
     }
-    return every(identity, conditionMatch(opt.condition, principal, query, 'R7', ids), result('allow', 'R7', '命中显式或属性 opt-in。', ids))
+    return every(scope.decision, identity, conditionMatch(opt.condition, principal, query, 'R7', ids), result('allow', 'R7', '命中显式或属性 opt-in。', ids))
   }).filter(Boolean)
-  const attrs = query.context?.attributes?.iam ?? query.context?.attributes ?? principal.sessionTags ?? principal.tags
-  if (attrs && iamTypes.includes(principal.type) && Object.hasOwn(attrs, 'AmazonDataZoneProject') && attrs.AmazonDataZoneProject != null) {
+  const project = lookupRequestAttribute(principal, query.context, 'AmazonDataZoneProject')
+  if (iamTypes.includes(principal.type) && project.status === 'available' && typeof project.value === 'string') {
     opts.push(result('allow', 'R7', 'AmazonDataZoneProject 标签使主体对 Catalog 资源 opt in。', [principal.id, resource.id], { sources: [{ url: docs + 'abac-considerations.html' }] }))
   }
   const defaultOptIn = result(completeness(ctx.snapshot, 'optIns', resource) === 'complete' ? 'deny' : 'unknown', 'R7', '未找到适用 opt-in。', [principal.id, resource.id])
   const opted = any(opts.length ? [...opts, defaultOptIn] : [defaultOptIn])
   let metadata = iamAllowed.status === 'deny' || opted.status === 'allow' ? 'lf'
     : iamAllowed.status === 'allow' && opted.status === 'deny' ? 'iam' : 'unknown'
-  let storage = registration === 'unregistered' ? 'iam' : registration === 'lf' ? 'lf' : 'unknown'
-  const registrationEvidence = [result(registration === 'unknown' ? 'unknown' : 'allow', 'R7', '对象存储注册模式为 ' + registration + '。', [resource.id, resource.locationId])]
-  if (registration === 'hybrid') {
+  let storage = registration.mode === 'unregistered' ? 'iam' : registration.mode === 'lf' ? 'lf' : 'unknown'
+  const registrationEvidence = [...registration.evidence]
+  if (registration.mode === 'hybrid') {
     storage = opted.status === 'allow' ? 'lf' : opted.status === 'deny' ? 'iam' : 'unknown'
-  } else if (registration === 'lf' && iamAllowed.status === 'allow' && opted.status !== 'allow') {
+  } else if (registration.mode === 'lf' && iamAllowed.status === 'allow' && opted.status !== 'allow') {
     metadata = 'unknown'
     storage = 'unknown'
-    registrationEvidence.push(result('unknown', 'R7', '普通 LF 注册同时保留 IAMAllowedPrincipals Super，兼容路径证据冲突。', [resource.id], { kind: 'inputConflict' }))
+    registrationEvidence.push(...result('unknown', 'R7', '普通 LF 注册同时保留 IAMAllowedPrincipals Super，兼容路径证据冲突。', [resource.id], { kind: 'inputConflict' }).evidence)
   }
-  return { metadata, storage, evidence: [...iamAllowed.evidence, ...opted.evidence, ...registrationEvidence.flatMap(item => item.evidence)] }
+  if (registration.conflict && iamAllowed.status === 'allow' && opted.status !== 'allow') metadata = 'unknown'
+  return { metadata, storage, evidence: [...iamAllowed.evidence, ...opted.evidence, ...registrationEvidence] }
 }
 
 function pathsFor(ctx, resource, principal, query, allGrants) {
@@ -621,17 +672,19 @@ function pathsFor(ctx, resource, principal, query, allGrants) {
     const type = resource.type
     const checks = [...(permissions[type] ?? []), 'ALL', ...(catalogTypes.includes(type) ? catalogPermissions : [])]
     for (const action of checks) {
-      const scope = grantScope(ctx, grant, resource, action)
+      const scope = grantScope(ctx, grant, resource, action, principal.account)
       if (!scope) continue
       const decision = every(scope.decision, identity, bound)
-      outcomes.push({ ...scope, decision, grantable: every(decision, grantOptionDecision(grant, scope, resource, action)) })
+      const share = scope.share && every(scope.share, identity, bound)
+      outcomes.push({ ...scope, decision, share, grantable: every(decision, grantOptionDecision(grant, scope, resource, action)) })
     }
   }
-  namedConflicts(resource, outcomes)
+  tablePermissionConflicts(ctx, resource, outcomes)
   for (const path of outcomes) {
     if (!path.conflict) continue
     path.decision = every(path.decision, path.conflict)
     path.grantable = every(path.grantable, path.conflict)
+    if (path.share) path.share = every(path.share, path.conflict)
   }
   const filterPaths = outcomes.filter(path => path.action === 'SELECT' && path.grant?.filterId && path.decision.status !== 'deny')
   const filtersPerPrincipal = new Map()
@@ -746,6 +799,46 @@ export function permission(entry, action, grantable = false) {
   return (grantable ? outcome?.grantable : outcome) ?? entry?.missing ?? known('unknown')
 }
 
+function shareForEntry(ctx, entry) {
+  const { resource, principal, paths } = entry
+  if (resource.account === principal.account) return known('notApplicable')
+  if (inactive(ctx, resource)) return entry.missing
+  const relevant = [
+    ...(ctx.sharedResources.get(resource.id) ?? []),
+    ...(ctx.unscopedShares.get(principal.account) ?? []),
+  ].filter(share => {
+    const consumer = share.consumerAccount ?? share.recipientAccount
+    return (!consumer || consumer === principal.account) && (!share.producerAccount || share.producerAccount === resource.account)
+  })
+  const proofs = paths.filter(path => path.share)
+  const associatedShareIds = unique(proofs.filter(path => path.share.status === 'allow').flatMap(path => path.associatedShareIds))
+  const complete = completeness(ctx.snapshot, 'shares', resource) === 'complete'
+  const fallback = result(complete ? 'deny' : 'unknown', 'R6', '缺少当前资源和接收账号的可用共享记录。', [resource.id, principal.id])
+  const decision = every(resourceShareChecks(ctx, resource), any([...proofs.map(path => path.share),
+    ...relevant.map(share => evaluateShare(share, resource, principal.account, { associated: associatedShareIds.includes(share.id) }))], fallback))
+  return { ...decision, associatedShareIds }
+}
+
+function optionScopes(entry, action, matching) {
+  const { resource, principal } = entry
+  const scopes = matching.filter(path => ['allow', 'unknown'].includes(path.grantable.status)).map(path => {
+    const localOnly = path.localOnly || principal.account !== resource.account
+      || ['lfTagExpression', 'catalogLink', 'databaseLink', 'tableLink'].includes(resource.type)
+    const recipientScope = { type: localOnly ? 'sameAccount' : 'localOrEligibleExternal', account: principal.account }
+    const iamPrerequisites = [{ action: 'lakeformation:GrantPermissions', status: 'unknown' }]
+    if (!localOnly && resource.type !== 'location') iamPrerequisites.push({ action: 'ram:CreateResourceShare', status: 'unknown', when: 'externalRam' })
+    return {
+      ...path.grantable, ...(action === 'SELECT' ? { columns: path.columns } : {}), predicates: path.predicates,
+      recipientScope, iamPrerequisites,
+    }
+  })
+  const allowedColumns = new Set(scopes.filter(scope => scope.status === 'allow').flatMap(scope => scope.columns ?? []))
+  return {
+    scopes,
+    ...(action === 'SELECT' ? { columns: (resource.columns ?? []).map(column => column.name).filter(name => allowedColumns.has(name)) } : {}),
+  }
+}
+
 function finishEntry(ctx, entry) {
   const { resource, paths, derived, missing } = entry
   const permissionNames = unique([...Object.keys(entry.permissions), ...paths.map(path => path.action), ...derived.map(() => 'DESCRIBE')])
@@ -755,7 +848,7 @@ function finishEntry(ctx, entry) {
     if (action === 'DESCRIBE') decisions.push(...derived.map(path => path.decision))
     entry.permissions[action] = {
       ...any([...decisions, missing]),
-      grantable: any([...matching.map(path => path.grantable), missing]),
+      grantable: { ...any([...matching.map(path => path.grantable), missing]), ...optionScopes(entry, action, matching) },
     }
   }
   entry.select = paths.filter(path => path.action === 'SELECT' && !path.management).map(path => ({
@@ -776,6 +869,7 @@ function finishEntry(ctx, entry) {
     }).evidence)
   }
   entry.metadata = { ...metadata, columns: columns.filter(column => visible.has(column)), parameters: metadata.status === 'allow' ? parameters : {} }
+  entry.share = shareForEntry(ctx, entry)
 }
 
 export function buildGrants(snapshot, principal, query = {}) {
@@ -787,8 +881,9 @@ export function buildGrants(snapshot, principal, query = {}) {
   for (const udf of ctx.resources.values()) {
     if (udf.type !== 'udf' || udf.governanceMode !== 'LAKE_FORMATION' || inactive(ctx, udf) || udf.defaultSelect !== true) continue
     const subject = udf.principalId ?? udf.arn
-    if (subject && udf.catalogId) {
-      grants.push({ id: udf.id + ':creation-default', principalId: subject, selector: { type: 'anyTable', catalogId: udf.catalogId }, permissions: ['SELECT'] })
+    const catalog = catalogId(ctx, udf)
+    if (subject && catalog) {
+      grants.push({ id: udf.id + ':creation-default', principalId: subject, selector: { type: 'anyTable', catalogId: catalog }, permissions: ['SELECT'] })
     }
   }
   const entries = new Map()
@@ -808,6 +903,7 @@ export function buildGrants(snapshot, principal, query = {}) {
 }
 
 function compareExpressions(source, proposal, allowSubset) {
+  if (!isTagExpression(source) || !isTagExpression(proposal)) return false
   const original = normalizeTags(source)
   const requested = normalizeTags(proposal)
   const keys = Object.keys(requested)
@@ -817,7 +913,14 @@ function compareExpressions(source, proposal, allowSubset) {
     && requested[key].every(value => original[key].includes(value)))
 }
 
-function proposalAuth(ctx, actor, recipient, grant, action, anchor, targets, entries, query) {
+function sourceScopeSharing(ctx, source, anchor, recipient, action, actor) {
+  if (actor.account === anchor.account) return known('allow')
+  const matched = [...ctx.resources.values()].filter(resource => !inactive(ctx, resource) && scopeMatch(ctx, source.selector, resource, source)?.decision.status === 'allow')
+  return any(matched.map(resource => sharing(ctx, source, resource, recipient, action, false, actor.account)),
+    result('unknown', 'R6', '未采集可证明通配授权共享范围的对象。', [source.id, anchor.id]))
+}
+
+function proposalAuth(ctx, actor, recipient, grant, action, anchor, entries, query) {
   const ids = [grant.id, actor.id, recipient.id, anchor?.id]
   const complete = completeness(ctx.snapshot, 'grants', anchor) === 'complete'
   const absent = result(complete ? 'deny' : 'unknown', 'R5', '没有已知的适用可转授权限覆盖请求范围。', ids)
@@ -855,10 +958,10 @@ function proposalAuth(ctx, actor, recipient, grant, action, anchor, targets, ent
         continue
       }
       if (!compareExpressions(original, expression, isConsumer)) continue
-      const checks = [identity, sharing(ctx, source, anchor, upstreamRecipient, actor, action)]
+      const checks = [identity, sourceScopeSharing(ctx, source, anchor, upstreamRecipient, action, actor)]
       if (!isConsumer) {
         const expressionId = selector.expressionId ?? source.selector.expressionId ?? [...ctx.expressions.values()]
-          .find(item => compareExpressions(item.expression ?? item.tags ?? item.body, expression, false))?.id
+          .find(item => compareExpressions(savedExpression(item), expression, false))?.id
         checks.push(expressionId ? permission(entries.get(expressionId), 'GRANT_WITH_LF_TAG_EXPRESSION')
           : result(complete ? 'deny' : 'unknown', 'R5', '缺少 GrantWithLFTagExpression 的独立证据。', [...ids, source.id]))
       }
@@ -881,7 +984,7 @@ function proposalAuth(ctx, actor, recipient, grant, action, anchor, targets, ent
       if (!covers || source.condition || source.columns || source.filterId) continue
       const identity = principalMatch(ctx, source, actor, anchor, query, true)
       if (!identity) continue
-      matches.push(every(identity, sharing(ctx, source, anchor, ctx.principals.get(source.principalId), actor, action), result('allow', 'R5', '可转授的通配范围覆盖拟议通配范围。', [...ids, source.id])))
+      matches.push(every(identity, sourceScopeSharing(ctx, source, anchor, ctx.principals.get(source.principalId), action, actor), result('allow', 'R5', '可转授的通配范围覆盖拟议通配范围。', [...ids, source.id])))
     }
     return any([...matches, absent])
   }
@@ -914,7 +1017,7 @@ function shareVersion(ctx, resource, recipient, grant, action, operation) {
   const direct = !aggregateTypes.includes(recipient.type)
   if (action === 'DATA_LOCATION_ACCESS' || resource.type === 'udf') return known('allow')
   const resourceLineage = [resource, ...ancestors(ctx, resource)]
-  const modern = resourceLineage.some(item => item.federation || resourceRegistration(ctx, item) === 'hybrid')
+  const modern = resourceLineage.some(item => item.federation || resourceRegistration(ctx, item).mode === 'hybrid')
   const v3 = direct || tagged && organization
   const needsVersion = modern || v3 || tagged
   const deny = modern && producer < 4 || v3 && producer < 3 || tagged && producer < 3 && consumer >= 3
@@ -944,6 +1047,9 @@ function validateProposal(ctx, grant, recipient, resource, targets) {
   if (grant.condition && (grantable.length || grant.selector.type === 'tagPolicy' || recipient.type === 'identityCenter')) {
     append('deny', 'R5', 'ABAC 不支持在 LF-Tag 策略或 Identity Center 上授权，也不支持 grant option。')
   }
+  if (grant.selector.type === 'tagPolicy' && !expressionFor(ctx, grant.selector)) {
+    append('unknown', 'R2', '未采集可用的 LF-Tag 表达式正文。')
+  }
   if ((grant.columns || grant.filterId) && (grant.selector.type !== 'named' || requested.some(action => action !== 'SELECT'))) {
     append('deny', 'R4', '列或数据过滤器选择器仅用于命名表 SELECT。')
   }
@@ -957,16 +1063,18 @@ function validateProposal(ctx, grant, recipient, resource, targets) {
     else if (grant.columns?.include || filter?.columns?.include) append('unknown', 'R5', '列包含清单的 grant option 存在 AWS 文档冲突。', { kind: 'documentConflict', sources: includeConflict })
   }
   const tableCandidates = targets.filter(target => target.type === 'table')
-  if (requested.some(action => ['SELECT', 'DESCRIBE', 'ALL', ...mutations].includes(action)) && tableCandidates.length && grant.selector.type !== 'tagPolicy') {
+  if (requested.some(action => ['SELECT', 'DESCRIBE', 'ALL', ...mutations].includes(action)) && tableCandidates.length) {
     const recipientEntries = buildGrants(ctx.snapshot, recipient)
     for (const table of tableCandidates) {
-      const scoped = selectScope(ctx, grant, table, { columns: (table.columns ?? []).map(column => column.name), partial: false, decision: known('allow') })
+      const scope = scopeMatch(ctx, grant.selector, table, grant)
+      const scoped = selectScope(ctx, grant, table, scope)
       checks.push(scoped.decision)
       const paths = recipientEntries.get(table.id).paths
-      const conflict = paths.filter(path => path.grant?.selector.type === 'named'
-        && path.grant.principalId === recipient.id
-        && (requested.includes('SELECT') && scoped.partial ? [...mutations, 'DESCRIBE'].includes(path.action)
-          : requested.some(action => ['ALL', 'DESCRIBE', ...mutations].includes(action)) && path.action === 'SELECT' && path.partial))
+      const proposesPartial = grant.selector.type === 'named' && requested.includes('SELECT') && scoped.partial
+      const proposesBlocker = !scoped.partial && requested.some(action => ['ALL', 'DESCRIBE', ...mutations].includes(action))
+      const conflict = paths.filter(path => !path.management && (proposesPartial
+        ? mutations.includes(path.action) || path.action === 'DESCRIBE' && !path.partial
+        : proposesBlocker && path.grant?.selector.type === 'named' && path.action === 'SELECT' && path.partial))
       if (conflict.length) {
         const active = any(conflict.map(path => path.decision))
         if (active.status !== 'deny') append(active.status === 'allow' ? 'deny' : 'unknown', 'R4', '受让人当前命名授权与拟议部分列或表管理权限冲突。')
@@ -1005,19 +1113,19 @@ export function evaluateGrant(snapshot, principal, operation, entries, query = {
   if (!anchor) return result('unknown', 'R5', '拟议授权没有可定位的组织、区域或资源范围锚点。', [grant.id, selector.resourceId, selector.databaseId, selector.catalogId])
   const targets = selector.type === 'named' ? [anchor] : [...ctx.resources.values()].filter(resource => scopeMatch(ctx, selector, resource, grant))
   const checkTarget = selector.type === 'named' ? anchor
-    : targets.find(target => [target, ...ancestors(ctx, target)].some(item => item.federation || resourceRegistration(ctx, item) === 'hybrid'))
+    : targets.find(target => [target, ...ancestors(ctx, target)].some(item => item.federation || resourceRegistration(ctx, item).mode === 'hybrid'))
       ?? { ...anchor, type: selector.resourceType ?? 'table' }
   const targetActions = actions(grant.permissions)
   const downstream = principal.account !== anchor.account && recipient.account === principal.account
   const checks = [validateProposal(ctx, grant, recipient, anchor, targets)]
   for (const action of targetActions) {
     if (!downstream || action === 'DATA_LOCATION_ACCESS' && grant.upstreamId) {
-      checks.push(sharing(ctx, grant, checkTarget, recipient, principal, action, true))
+      checks.push(sharing(ctx, grant, checkTarget, recipient, action, true, principal.account))
     }
     if (!downstream && (recipient.account !== anchor.account || ['ou', 'organization'].includes(recipient.type))) {
       checks.push(shareVersion(ctx, checkTarget, recipient, grant, action, operation))
     }
-    checks.push(proposalAuth(ctx, principal, recipient, grant, action, anchor, targets, entries ?? buildGrants(snapshot, principal, query), query))
+    checks.push(proposalAuth(ctx, principal, recipient, grant, action, anchor, entries ?? buildGrants(snapshot, principal, query), query))
   }
   if (!checks.some(check => check.status === 'deny')) {
     checks.push(result('allow', 'R5', 'LF 转授资格已按拟议范围求值，请求级 IAM 另行检查。', [grant.id, anchor.id]))

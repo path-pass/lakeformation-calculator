@@ -1,3 +1,9 @@
+import { MAX_MATCH_LENGTH, trimSpaces, wildcardMatch } from './matching.mjs';
+import { lookupRequestAttribute } from './request-attributes.mjs';
+import { deletedGlueObject, evaluateShare } from './resource-facts.mjs';
+import { isLfTags, isTagExpression, savedExpression } from './lf-tag-input.mjs';
+import { evidenceId, recordIds } from './evidence.mjs';
+
 const LF = 'https://docs.aws.amazon.com/lake-formation/latest/dg/';
 const DCF = LF + 'partiql-support.html';
 const DCF_LIMITS = LF + 'data-filtering-notes.html';
@@ -8,7 +14,8 @@ const CROSS_RLS = LF + 'rls-policies-cross-account.html';
 const ATHENA_VIEW = 'https://docs.aws.amazon.com/athena/latest/ug/lf-athena-limitations.html';
 
 function evidence(id, rule, message, url, kind = 'documented', records = []) {
-  return { id, rule, message, records, sources: [{ url }], kind };
+  const ids = recordIds(records);
+  return { id: evidenceId(id, ids, rule, message, url, kind), rule, message, records: ids, sources: [{ url }], kind };
 }
 
 function uniqueEvidence(items) {
@@ -39,6 +46,7 @@ const KEYWORDS = new Set('AND OR NOT BETWEEN IN LIKE IS NULL TRUE FALSE SELECT F
 const RLS_FUNCTIONS = new Set('CAST EXTRACT LENGTH LOWER MAX MIN SUBSTRING TRIM UPPER'.split(' '));
 const RLS_DYNAMIC = /^context\.(iam\.[A-Za-z0-9_+=.:/@-]{1,128}|aws\.(PrincipalAccount|PrincipalArn)|datazone\.projectId)$/;
 const comparisonOps = new Set(['=', '<>', '!=', '<', '>', '<=', '>=']);
+const fromEnd = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'UNION', 'EXCEPT', 'INTERSECT']);
 
 function tokenStream(text, mode) {
   const pattern = /\s+|--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|\$\{[^}]*\}|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[A-Za-z_][A-Za-z_0-9]*|<=|>=|<>|!=|[=<>.,()+*-]/gy;
@@ -63,9 +71,63 @@ function tokenStream(text, mode) {
 function parsePredicate(text, resource, mode) {
   const tokens = tokenStream(text, mode);
   const dependencies = new Set();
+  const referenceTables = new Map();
+  let referenceIssue;
+  let hasSubquery = false;
+  if (mode === 'RLS') {
+    // Track SELECT scopes so FROM inside a function such as EXTRACT is separate from FROM in a subquery.
+    const scopes = [{ query: false }];
+    const unresolved = () => {
+      referenceIssue ??= new PredicateIssue('无法解析 RLS 子查询引用表的完整范围', 'unmodeled');
+    };
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i].toUpperCase();
+      const scope = scopes.at(-1);
+      if (token === '(') {
+        const query = tokens[i + 1]?.toUpperCase() === 'SELECT';
+        scopes.push({ query, from: false, source: false });
+        hasSubquery ||= query;
+      } else if (token === ')' && scopes.length > 1) {
+        if (scope.query && !scope.source) unresolved();
+        scopes.pop();
+      } else if (tokens[i].startsWith('${') && RLS_DYNAMIC.test(tokens[i].slice(2, -1))) {
+        dependencies.add(tokens[i].slice(2, -1));
+      } else if (scope.query && fromEnd.has(token)) {
+        scope.from = false;
+        if (['UNION', 'EXCEPT', 'INTERSECT'].includes(token)) unresolved();
+      } else if (scope.query && (token === 'FROM' || token === 'JOIN' || token === ',' && scope.from)) {
+        if (token === 'FROM') {
+          if (scope.source) unresolved();
+          scope.from = true;
+        } else if (!scope.from) unresolved();
+        const parts = [];
+        let offset = i + 1;
+        while (tokens[offset] && tokens[offset] !== '(') {
+          if (parts.length >= 3 || fromEnd.has(tokens[offset].toUpperCase())) break;
+          try {
+            parts.push(identifier(tokens[offset]).name);
+          } catch (error) {
+            if (!(error instanceof PredicateIssue)) throw error;
+            break;
+          }
+          offset++;
+          if (tokens[offset] !== '.') break;
+          offset++;
+        }
+        if (tokens[offset] === '(' || tokens[offset - 1] === '.' || !parts.length) {
+          unresolved();
+        } else if (parts.length < 2) {
+          referenceIssue = new PredicateIssue('RLS 子查询引用表必须使用限定名');
+        } else {
+          referenceTables.set(JSON.stringify(parts), parts);
+          dependencies.add(parts.join('.'));
+          scope.source = true;
+        }
+      }
+    }
+  }
   let index = 0;
   let nesting = 0;
-  let hasSubquery = false;
   const peek = () => tokens[index]?.toUpperCase();
   const pop = () => tokens[index++];
   const accept = value => peek() === value && Boolean(pop());
@@ -79,7 +141,6 @@ function parsePredicate(text, resource, mode) {
     return value;
   }
   function skipGroup() {
-    const start = index;
     let depth = 1;
     while (depth && index < tokens.length) {
       const token = pop();
@@ -87,22 +148,12 @@ function parsePredicate(text, resource, mode) {
       if (token === ')') depth--;
     }
     if (depth) throw new PredicateIssue('条件缺少右括号');
-    return tokens.slice(start, index - 1);
   }
   function subquery() {
     if (mode !== 'RLS') throw new PredicateIssue('DCF 条件不支持子查询');
     expect('SELECT');
-    hasSubquery = true;
     // shortcut: query dependencies only; evaluate with engine evidence until reference-table execution is modeled.
-    const contents = skipGroup();
-    for (let i = 0; i < contents.length; i++) {
-      const token = contents[i];
-      if (token.startsWith('${') && RLS_DYNAMIC.test(token.slice(2, -1))) dependencies.add(token.slice(2, -1));
-      if (!['FROM', 'JOIN'].includes(token.toUpperCase()) || contents[i + 2] !== '.') continue;
-      const parts = [identifier(contents[i + 1]).name, identifier(contents[i + 3]).name];
-      if (contents[i + 4] === '.') parts.push(identifier(contents[i + 5]).name);
-      dependencies.add(parts.join('.'));
-    }
+    skipGroup();
     return { kind: 'unsupported', detail: 'RLS 引用表子查询需要已观测的样本求值' };
   }
   function identifier(token) {
@@ -165,6 +216,9 @@ function parsePredicate(text, resource, mode) {
     const top = resolveColumns(resource, [path[0].name], [mode === 'DCF' && path[0].quoted])[0];
     if (mode === 'DCF' && path.length > 1 && top?.partitionKey) throw new PredicateIssue('DCF 条件不能引用分区列的嵌套字段');
     if (mode === 'DCF' && path.some(part => DCF_RESTRICTED.has(part.name.toLowerCase()))) throw new PredicateIssue('DCF 条件引用了保留列名');
+    if (column.type && !isBoundedColumnType(column.type)) {
+      throw new PredicateIssue(`列 ${column.name} 的 Glue 类型格式或长度超限`, 'inputLimit');
+    }
     const type = describeType(column.type, mode);
     if (!type) throw new PredicateIssue(`列 ${column.name} 的 Glue 类型 ${column.type ?? '（缺失）'} 未受支持`, column.type ? 'invalidInput' : 'missingEvidence');
     dependencies.add(column.name);
@@ -224,7 +278,7 @@ function parsePredicate(text, resource, mode) {
   const or = () => chain(and, ['OR'], 'logic');
   const tree = or();
   if (index !== tokens.length) throw new PredicateIssue(`条件含有多余的输入 ${tokens[index]}`);
-  return { tree, dependencies: [...dependencies], hasSubquery };
+  return { tree, dependencies: [...dependencies], hasSubquery, referenceIssue, referenceTables: [...referenceTables.values()] };
 }
 
 function columnPath(column) {
@@ -240,9 +294,22 @@ function resolveColumns(resource, path, quoted = []) {
   });
 }
 
+export function isBoundedColumnType(raw) {
+  if (typeof raw !== 'string' || raw.length > 512 || !raw.trim()) return false;
+  let depth = 0;
+  let quoted = false;
+  for (const char of raw) {
+    if (char === '`') quoted = !quoted;
+    if (quoted) continue;
+    if (char === '<' && ++depth > 16) return false;
+    if (char === '>' && --depth < 0) return false;
+  }
+  return depth === 0 && !quoted;
+}
+
 function describeType(raw, mode) {
-  const type = typeof raw === 'string' ? raw.toLowerCase().replace(/\s/g, '') : undefined;
-  if (!type) return null;
+  if (!isBoundedColumnType(raw)) return null;
+  const type = raw.toLowerCase().replace(/\s/g, '');
   if (/^(string|varchar|char)(\(\d+\))?$/.test(type)) return { kind: 'string', fixed: type.startsWith('char') };
   if (type === 'boolean' || (mode === 'RLS' && type === 'bool')) return { kind: 'boolean' };
   if (['int', 'integer', 'bigint', 'long'].includes(type) || (mode === 'RLS' && ['tinyint', 'smallint', 'int2', 'int4', 'int8'].includes(type))) {
@@ -294,6 +361,9 @@ function validDate(value) {
 
 function scalar(raw, type, sample = false) {
   if (raw === null) return null;
+  if (typeof raw === 'string' && raw.length > MAX_MATCH_LENGTH) {
+    throw new PredicateIssue('可比较的字符串超过长度上限', 'inputLimit');
+  }
   if (type.kind === 'exact') {
     if (sample && (typeof raw !== type.wire || (type.wire === 'number' && !Number.isSafeInteger(raw)))) {
       throw new PredicateIssue(`精确类型样本需要 ${type.wire === 'string' ? '十进制 JSON 字符串' : '安全的 JSON 整数'}`);
@@ -308,7 +378,7 @@ function scalar(raw, type, sample = false) {
   }
   if (type.kind === 'array' && Array.isArray(raw)) return { kind: 'array', values: raw.map(item => scalar(item, type.item, sample)) };
   if (type.kind === 'boolean' && typeof raw === 'boolean') return raw;
-  if (type.kind === 'string' && typeof raw === 'string') return { kind: 'string', value: type.fixed ? raw.replace(/ +$/, '') : raw };
+  if (type.kind === 'string' && typeof raw === 'string') return { kind: 'string', value: type.fixed ? trimSpaces(raw) : raw };
   if (type.kind === 'date' && validDate(raw)) return { kind: 'date', value: raw };
   if (type.kind === 'timestamp' && typeof raw === 'string' && /^\d{4}-\d\d-\d\d (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?$/.test(raw) && validDate(raw.slice(0, 10))) {
     const [time, fraction = ''] = raw.split('.');
@@ -320,14 +390,6 @@ function scalar(raw, type, sample = false) {
 
 function valueAt(object, key) {
   return object && Object.hasOwn(object, key) ? object[key] : undefined;
-}
-
-function attribute(attributes, key) {
-  const direct = valueAt(attributes, key);
-  const [namespace, ...parts] = key.slice(8).split('.');
-  const name = parts.join('.');
-  const group = valueAt(attributes, namespace) ?? valueAt(valueAt(attributes, 'context'), namespace);
-  return direct === undefined ? valueAt(group, name) : direct;
 }
 
 function sampleField(row, column, mode) {
@@ -366,26 +428,6 @@ function logic(op, left, right) {
   return result;
 }
 
-function like(value, pattern) {
-  const input = [...value];
-  const glob = [...pattern];
-  let i = 0, p = 0, restart = -1, matched = 0;
-  while (i < input.length) {
-    if (glob[p] === '%') {
-      restart = p++;
-      matched = i;
-    } else if (glob[p] === '_' || glob[p] === input[i]) {
-      i++;
-      p++;
-    } else if (restart >= 0) {
-      p = restart + 1;
-      i = ++matched;
-    } else return false;
-  }
-  while (glob[p] === '%') p++;
-  return p === glob.length;
-}
-
 function toApprox(value) {
   if (value.kind !== 'exact') return value.value;
   const approximate = Number(`${value.value}e-${value.scale}`);
@@ -410,7 +452,11 @@ function evaluateComparison(op, a, b) {
   const kind = value => value.kind ?? typeof value;
   const numeric = value => ['exact', 'float'].includes(value.kind);
   if (kind(a) !== kind(b) && !(numeric(a) && numeric(b))) throw new PredicateIssue('条件比较的操作数类型不兼容');
-  if (op === 'LIKE') return like(a.value, b.value) ? TRUE : FALSE;
+  if (op === 'LIKE') {
+    const match = wildcardMatch(a.value, b.value, '%', '_');
+    if (match === undefined) throw new PredicateIssue('LIKE 匹配超过工作量上限', 'inputLimit');
+    return match ? TRUE : FALSE;
+  }
   let x = typeof a === 'boolean' ? a : a.value;
   let y = typeof b === 'boolean' ? b : b.value;
   if (a.kind === 'exact' && b.kind === 'exact') [x, y] = commonExact(a, b);
@@ -499,8 +545,9 @@ function compileTree(node, mode, expected) {
         type: simpleType('string'),
         constant: true,
         run: state => read(state, `动态属性 ${node.key} 尚未采集`, () => {
-          const value = attribute(state.attributes, node.key);
-          return value === undefined ? undefined : scalar(value, simpleType('string'));
+          const attribute = lookupRequestAttribute(state.principal, state, node.key);
+          if (attribute.status === 'uncollected') return undefined;
+          return scalar(attribute.status === 'absent' ? null : attribute.value, simpleType('string'));
         }),
       };
     case 'unsupported':
@@ -600,7 +647,7 @@ function compileTree(node, mode, expected) {
         run: state => {
           const value = arg.run(state);
           if (value === undefined || value === null) return value;
-          const textFunctions = { UPPER: s => s.toUpperCase(), LOWER: s => s.toLowerCase(), TRIM: s => s.replace(/^ +| +$/g, '') };
+          const textFunctions = { UPPER: s => s.toUpperCase(), LOWER: s => s.toLowerCase(), TRIM: s => trimSpaces(s, true) };
           if (returnsString) return scalar(textFunctions[node.fn](value.value), type);
           if (node.fn === 'LENGTH') return scalar([...value.value].length, type);
           const zero = value.kind === 'exact' ? 0n : 0;
@@ -629,12 +676,14 @@ function compilePredicate(text, resource, mode) {
           throw error;
         }
         if (!column.type) throw new PredicateIssue(`列 ${column.name} 的 Glue 类型尚未采集`, 'missingEvidence');
+        if (!isBoundedColumnType(column.type)) throw new PredicateIssue(`列 ${column.name} 的 Glue 类型格式或长度超限`, 'inputLimit');
         if (!describeType(column.type, mode) && !/^struct(?:\s*<.*>)?$/i.test(column.type)) {
           throw new PredicateIssue(`DCF 目标表的 Glue 类型 ${column.type} 未受支持`);
         }
       }
     }
     parsed = parsePredicate(text, resource, mode);
+    if (parsed.referenceIssue) throw parsed.referenceIssue;
     const compiled = compileTree(parsed.tree, mode);
     if (compiled.type && !['boolean', 'null'].includes(compiled.type.kind)) throw new PredicateIssue('行条件必须产生布尔值');
     if (mode === 'DCF' && !['logic', 'not', 'compare', 'nullTest', 'in'].includes(parsed.tree.kind)) {
@@ -670,8 +719,9 @@ function compilePredicate(text, resource, mode) {
 }
 
 export function validatePredicate(text, resource, { mode = 'DCF' } = {}) {
-  const { status, evidence, dependencies = [], hasSubquery = false } = compilePredicate(text, resource, mode);
-  return { status, evidence, dependencies, hasSubquery };
+  const { status, evidence, dependencies = [], hasSubquery = false, referenceTables = [], referenceIssue } =
+    compilePredicate(text, resource, mode);
+  return { status, evidence, dependencies, hasSubquery, referenceTables, referencesResolved: !referenceIssue && status === 'allow' };
 }
 
 export function evaluatePredicate(text, resource, row, options = {}) {
@@ -759,10 +809,11 @@ function attachmentScope(attachment, principal, entry, snapshot, context) {
     checks.push(selector.databaseId ? selector.databaseId === resource.parentId ? 'allow' : 'deny' : 'unknown');
   } else if (selector?.type === 'tagPolicy') {
     if ((selector.catalogId && selector.catalogId !== resource.catalogId) || (selector.resourceType && selector.resourceType !== 'table')) return 'deny';
-    const saved = snapshot.expressions?.find(expression => expression.id === selector.expressionId);
-    const expression = selector.expression ?? saved?.expression ?? saved?.tags ?? saved?.body;
+    const saved = snapshot.expressions?.find(expression => expression.id === selector.expressionId)
+      ?? snapshot.resources?.find(item => item.type === 'lfTagExpression' && item.id === selector.expressionId);
+    const expression = selector.expression ?? savedExpression(saved);
     const tags = entry.tags ?? resource.tags;
-    if (!expression || !tags) checks.push('unknown');
+    if (!isTagExpression(expression) || !isLfTags(tags)) checks.push('unknown');
     else {
       const missing = ['partial', 'unknown'].includes(scopeCompleteness(snapshot, 'tags', resource, owner)) ? 'unknown' : 'deny';
       checks.push(...tagMatch(expression, tags, value => value.toLowerCase(), true).map(status => status === 'unknown' ? missing : status));
@@ -777,9 +828,8 @@ function attachmentScope(attachment, principal, entry, snapshot, context) {
     else if (['allow', 'deny'].includes(observed[0]?.status)) checks.push(observed[0].status);
     else if (condition.tags) {
       const values = Object.fromEntries(Object.keys(condition.tags).map(key => {
-        const provided = attribute(context.attributes, `context.iam.${key}`);
-        const fallback = valueAt(context.attributes, key) ?? valueAt(context.tags ?? principal.sessionTags ?? principal.tags, key);
-        return [key, provided !== undefined ? provided : fallback ?? (context.attributesComplete === true ? null : undefined)];
+        const attribute = lookupRequestAttribute(principal, context, key);
+        return [key, attribute.status === 'absent' ? null : attribute.value];
       }));
       checks.push(...tagMatch(condition.tags, values));
     } else checks.push('unknown');
@@ -787,30 +837,40 @@ function attachmentScope(attachment, principal, entry, snapshot, context) {
   if (attachment.shareId) {
     const share = snapshot.shares?.find(item => item.id === attachment.shareId);
     if (!share) checks.push(scopeCompleteness(snapshot, 'shares', resource, owner) === 'complete' ? 'deny' : 'unknown');
-    else if (share.effective === false || share.available === false ||
-      ['deny', 'pending', 'revoked', 'rejected', 'expired', 'unavailable', 'deleted'].includes(share.status) ||
-      (share.producerAccount && share.producerAccount !== resource.account) ||
-      (share.consumerAccount && share.consumerAccount !== principal.account) ||
-      (share.region && share.region !== resource.region)) checks.push('deny');
-    else if (share.effective !== true && share.available !== true && !['allow', 'accepted', 'active', 'available'].includes(share.status) &&
-      !(share.invitationRequired === false && share.organizationEnabled === true)) checks.push('unknown');
+    else checks.push(evaluateShare(share, resource, principal.account, {
+      associated: entry.share?.associatedShareIds?.includes(share.id),
+    }).status);
   }
   return checks.includes('deny') ? 'deny' : checks.includes('unknown') ? 'unknown' : 'allow';
 }
 
-function attachmentColumns(policy, resource, lateBound) {
-  if (!Array.isArray(policy.attachmentColumns) || !Array.isArray(resource.columns)) {
+export function validateAttachmentColumns(policy, resource, { lateBound = false } = {}) {
+  if (!Array.isArray(policy?.attachmentColumns) || !Array.isArray(resource?.columns)) {
     return { status: 'unknown', message: '尚未采集 RLS 声明列或目标表 schema' };
   }
   for (const item of policy.attachmentColumns) {
-    const parts = item.path ?? tokenStream(item.name, 'RLS').filter(token => token !== '.').map(token => token.replace(/^"|"$/g, '').replaceAll('""', '"'));
+    if (!item || typeof item.name !== 'string' || item.name.length > MAX_MATCH_LENGTH) {
+      return { status: 'unknown', message: 'RLS 声明列名称缺失或超限' };
+    }
+    let parts = item.path;
+    if (!Array.isArray(parts)) {
+      try {
+        parts = tokenStream(item.name, 'RLS').filter(token => token !== '.').map(token => token.replace(/^"|"$/g, '').replaceAll('""', '"'));
+      } catch (error) {
+        if (!(error instanceof PredicateIssue)) throw error;
+        return { status: 'unknown', message: error.message };
+      }
+    }
+    if (!parts.length || parts.some(part => typeof part !== 'string')) return { status: 'unknown', message: 'RLS 声明列路径无效' };
     const matches = resolveColumns(resource, parts);
-    if (!matches.length) return { status: lateBound ? 'deny' : 'unknown', message: `RLS 目标表缺少声明列 ${item.name}` };
+    if (!matches.length) return { status: 'deny', message: `RLS 目标表缺少声明列 ${item.name}` };
     if (matches.length > 1) return { status: 'unknown', message: `RLS 声明列 ${item.name} 有歧义` };
     const expected = describeType(item.type, 'RLS');
     const actual = describeType(matches[0].type, 'RLS');
     if (!expected || !actual) return { status: 'unknown', message: `RLS 声明列 ${item.name} 的类型缺失或不受支持` };
-    if (JSON.stringify(expected) !== JSON.stringify(actual)) return { status: 'unknown', message: `RLS 声明列 ${item.name} 与表列类型不一致` };
+    if (JSON.stringify(expected) !== JSON.stringify(actual)) return {
+      status: lateBound ? 'unknown' : 'deny', message: `RLS 声明列 ${item.name} 与表列类型不一致`,
+    };
   }
   return { status: 'allow' };
 }
@@ -818,14 +878,16 @@ function attachmentColumns(policy, resource, lateBound) {
 function attachedPolicy(snapshot, resource, attachment) {
   const policy = snapshot.rlsPolicies?.find(candidate => candidate.id === attachment.policyId);
   const records = [resource.id, attachment.id, attachment.policyId, attachment.shareId, ...(policy?.referenceTableIds ?? [])].filter(Boolean);
-  const note = (message, kind = 'documented') => evidence(`rls:${attachment.id}:${message}`, 'R9', message, RLS_LIMITS, kind, records);
+  const note = (message, kind = 'documented', extra = []) =>
+    evidence(`rls:${attachment.id}:${message}`, 'R9', message, RLS_LIMITS, kind, [...new Set([...records, ...extra])]);
   if (!policy) return knownRange('unknown', [note('RLS 附件对应的策略尚未采集', 'missingEvidence')]);
   if (policy.status === 'INVALID') return knownRange('deny', [note('RLS 策略为 INVALID，按 FALSE 执行')]);
   for (const id of policy.referenceTableIds ?? []) {
     const reference = snapshot.resources?.find(item => item.id === id);
-    if (reference?.deleted || ['deleted', 'missing'].includes(reference?.lifecycle) ||
-      (!reference && scopeCompleteness(snapshot, 'resources', resource, attachment.account) === 'complete')) {
-      return knownRange('deny', [note(`RLS 绑定的引用表 ${id} 已删除，按 FALSE 执行`)]);
+    const deleted = deletedGlueObject(snapshot, reference);
+    if (deleted || (!reference && scopeCompleteness(snapshot, 'resources', resource, attachment.account) === 'complete')) {
+      return knownRange('deny', [note(`RLS 绑定的引用表 ${id} 已随 ${deleted?.id ?? id} 删除，按 FALSE 执行`,
+        'documented', deleted ? [deleted.id] : [])]);
     }
     if (!reference || reference.lifecycle === 'unknown') {
       return knownRange('unknown', [note(`RLS 引用表 ${id} 的身份或生命周期尚未采集`, 'missingEvidence')], policy.predicate);
@@ -836,13 +898,7 @@ function attachedPolicy(snapshot, resource, attachment) {
   if (compiled.hasSubquery && !policy.referenceTableIds?.length) {
     return knownRange('unknown', [note('尚未采集子查询绑定的引用表 ID', 'missingEvidence')], policy.predicate);
   }
-  let schema;
-  try {
-    schema = attachmentColumns(policy, resource, attachment.selector?.type !== 'named');
-  } catch (error) {
-    if (!(error instanceof PredicateIssue)) throw error;
-    schema = { status: 'unknown', message: error.message };
-  }
+  const schema = validateAttachmentColumns(policy, resource, { lateBound: attachment.selector?.type !== 'named' });
   if (schema.status !== 'allow') return knownRange(schema.status, [note(schema.message)], schema.status === 'unknown' ? policy.predicate : undefined);
   const active = evidence(`rls:${attachment.id}:active`, 'R9', `RLS 附件 ${attachment.id} 生效`, RLS_ABOUT, 'documented', records);
   return predicateRange(policy.predicate, resource, 'RLS', [active]);
@@ -956,7 +1012,7 @@ export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = 
   const samples = (valueAt(snapshot.samples, resource.id) ?? []).map((row, index) => ({
     index,
     cells: Object.fromEntries(definitions.map(([name, , range]) => [
-      name, range.evaluate(row, { ...context, principalId: principal.id, sampleIndex: index }),
+      name, range.evaluate(row, { ...context, principal, principalId: principal.id, sampleIndex: index }),
     ])),
   }));
   return {

@@ -1,6 +1,7 @@
 import { demoQuery, demoSnapshot } from './demo.mjs';
 import { maxSnapshotBytes, parseSnapshot, validateSnapshot } from './snapshot.mjs';
 import { simulate } from './simulator.mjs';
+import { recordIds } from './evidence.mjs';
 
 const $ = id => document.getElementById(id);
 const statusNames = { allow: '允许', deny: '拒绝', unknown: '不确定', notApplicable: '不适用' };
@@ -173,24 +174,38 @@ function refreshTargets() {
   ]);
 }
 
-function applySnapshot(next, label, rebuild = true) {
-  if (next !== snapshot && next.principals.length) {
-    simulate(next, { principalId: next.principals[0].id });
+function applySnapshot(next, label, rebuild = true, initialQuery) {
+  const query = initialQuery ?? readQuery();
+  const principals = next.principals.map(item => [item.id, `${item.name ?? item.id} · ${item.account}`]);
+  const regions = [...new Set(next.resources.map(item => item.region))].sort();
+  const principalId = principals.some(([id]) => id === query.principalId) ? query.principalId : principals[0]?.[0];
+  const region = regions.includes(query.region) ? query.region : undefined;
+  const clearEvidence = !initialQuery && (rebuild || principalId !== query.principalId || region !== query.region);
+  const updatedQuery = { ...query, principalId, region };
+  if (query.operation) {
+    updatedQuery.operation = { ...query.operation };
+    if (clearEvidence) delete updatedQuery.operation.evidence;
+    if (!initialQuery && $('target').value && !next.resources.some(item =>
+      item.id === $('target').value && (!region || item.region === region))) {
+      delete updatedQuery.operation.targetId;
+    }
+    if (!initialQuery && $('execution-principal').value && !principals.some(([id]) => id === $('execution-principal').value)) {
+      delete updatedQuery.operation.executionPrincipalId;
+    }
   }
+  const nextResult = principalId ? simulate(next, updatedQuery) : undefined;
   snapshot = next;
-  importVersion++;
   $('snapshot-label').textContent = label;
+  if (clearEvidence) clearRequestEvidence();
   if (rebuild) {
-    clearRequestEvidence();
     $('editors').replaceChildren(...groups.map(([name, keys], index) => snapshotEditor(name, keys, index)));
   }
-  const principals = snapshot.principals.map(item => [item.id, `${item.name ?? item.id} · ${item.account}`]);
-  options($('principal'), principals);
+  options($('principal'), principals, principalId);
   options($('execution-principal'), [['', '按操作判断'], ...principals]);
-  const regions = [...new Set(snapshot.resources.map(item => item.region))].sort();
-  options($('region'), [['', '全部区域'], ...regions.map(region => [region, region])]);
+  options($('region'), [['', '全部区域'], ...regions.map(region => [region, region])], region ?? '');
   refreshTargets();
-  run();
+  showResult(nextResult);
+  importVersion++;
 }
 
 function clearRequestEvidence() {
@@ -230,21 +245,19 @@ function readQuery() {
 
 function run() {
   try {
-    if (!snapshot.principals.length) {
-      result = undefined;
-      notice('在 Principals 分组添加主体后即可模拟。');
-    } else {
-      result = simulate(snapshot, readQuery());
-      notice(`已模拟 ${snapshot.principals.find(item => item.id === result.query.principalId).name ?? result.query.principalId}。`);
-    }
-    const permissions = new Set(result?.resources.flatMap(item => Object.keys(item.permissions)) ?? []);
-    options($('permission-filter'), [['', '全部权限'], ...[...permissions].sort().map(name => [name, name])]);
-    drawResults();
+    showResult(snapshot.principals.length ? simulate(snapshot, readQuery()) : undefined);
   } catch (error) {
-    result = undefined;
-    drawResults();
     notice(error.message, true);
   }
+}
+
+function showResult(nextResult) {
+  result = nextResult;
+  const principal = snapshot.principals.find(item => item.id === result?.query.principalId);
+  notice(principal ? `已模拟 ${principal.name ?? principal.id}。` : '在 Principals 分组添加主体后即可模拟。');
+  const permissions = new Set(result?.resources.flatMap(item => Object.keys(item.permissions)) ?? []);
+  options($('permission-filter'), [['', '全部权限'], ...[...permissions].sort().map(name => [name, name])]);
+  drawResults();
 }
 
 function badge(status) {
@@ -266,8 +279,10 @@ function evidence(items) {
       list.append(el('li', String(item)));
       continue;
     }
-    const row = el('li', item.message ?? item.id, el('br'), el('small',
-      [item.id, ...(item.records ?? [])].filter(Boolean).join(' · ')));
+    const id = typeof item.id === 'string' ? item.id : '';
+    const message = typeof item.message === 'string' ? item.message : id;
+    const row = el('li', message, el('br'), el('small',
+      recordIds([id, ...(Array.isArray(item.records) ? item.records : [])]).join(' · ')));
     for (const source of item.sources ?? []) {
       if (source.quote) row.append(el('blockquote', source.quote));
       if (source.translation) row.append(el('p', source.translation));
@@ -342,6 +357,20 @@ function tagScope(item) {
       [scope, key, values.join('、'), el('code', column ? resourceId + '#' + column : resourceId)])));
 }
 
+function grantScopes(scopes) {
+  return (scopes ?? []).map(scope => {
+    const recipient = scope.recipientScope;
+    const recipientLabel = recipient.type === 'sameAccount'
+      ? `受让人限账号 ${recipient.account}` : `受让人可在账号 ${recipient.account} 内或符合条件的外部账号`;
+    const label = el('summary', recipientLabel, ' ', badge(scope.status));
+    return el('details', label,
+      scope.columns?.length ? el('p', '列 ', scope.columns.join('、')) : undefined,
+      scope.predicates?.length ? el('p', '行条件 ', scope.predicates.join(' AND ')) : undefined,
+      ...scope.iamPrerequisites.map(check => el('p', check.action, check.when === 'externalRam' ? '（经 RAM 对外共享） ' : ' ', badge(check.status))),
+      evidence(scope.evidence));
+  });
+}
+
 function renderResource(item, filteredPermissions) {
   const resource = item.resource;
   const granted = Object.values(item.permissions).filter(permission => permission.status === 'allow').length;
@@ -358,7 +387,8 @@ function renderResource(item, filteredPermissions) {
       return el('details', summary, evidence(permission.evidence),
         option ? el('p', '可转授 ', badge(option.status)) : undefined,
         evidence(option?.evidence),
-        option?.columns?.length ? el('p', '可转授列 ', option.columns.join('、')) : undefined);
+        option?.columns?.length ? el('p', '可转授列 ', option.columns.join('、')) : undefined,
+        ...grantScopes(option?.scopes));
     });
     const metadata = item.metadata ?? {};
     const metadataBlock = section('元数据',
@@ -480,7 +510,8 @@ $('copy-reasons').addEventListener('click', async () => {
     if (!value || typeof value !== 'object' || visited.has(value)) return;
     visited.add(value);
     if (typeof value.id === 'string' && typeof value.message === 'string' && value.rule) {
-      const line = `${value.id} ${value.message} ${(value.records ?? []).join(', ')}`.trim();
+      const ids = recordIds(Array.isArray(value.records) ? value.records : []);
+      const line = `${value.id} ${value.message} ${ids.join(', ')}`.trim();
       if (!seen.has(line)) lines.push(line);
       seen.add(line);
       return;
@@ -527,13 +558,9 @@ $('json-form').addEventListener('submit', event => {
   }
 });
 options($('operation'), operations);
-applySnapshot(snapshot, '合成示例');
-$('principal').value = demoQuery.principalId;
-$('region').value = demoQuery.region;
 $('operation').value = demoQuery.operation.type;
-refreshTargets();
-$('target').value = demoQuery.operation.targetId;
 $('query-columns').value = demoQuery.operation.columns.join(', ');
 const { type, targetId, columns, ...advanced } = demoQuery.operation;
 $('request-json').value = JSON.stringify({ operation: advanced, context: {} }, null, 2);
-run();
+applySnapshot(snapshot, '合成示例', true, demoQuery);
+$('target').value = targetId;

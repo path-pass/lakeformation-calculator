@@ -1,3 +1,6 @@
+import { MAX_MATCH_LENGTH, wildcardMatch } from './matching.mjs';
+import { evidenceId } from './evidence.mjs';
+
 const source = { url: 'https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-denyallow.html' };
 const asArray = value => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const and = checks => checks.includes(false) ? false : checks.includes(undefined) ? undefined : true;
@@ -5,27 +8,8 @@ const or = checks => checks.includes(true) ? true : checks.includes(undefined) ?
 const invert = value => value === undefined ? undefined : !value;
 
 function glob(pattern, value) {
-  if (typeof pattern !== 'string' || typeof value !== 'string' || pattern.includes('${')) return undefined;
-  let index = 0;
-  let offset = 0;
-  let star = -1;
-  let consumed = 0;
-  while (offset < value.length) {
-    if (pattern[index] === '*') {
-      star = index++;
-      consumed = offset;
-    } else if (pattern[index] === '?' || pattern[index] === value[offset]) {
-      index++;
-      offset++;
-    } else if (star >= 0) {
-      index = star + 1;
-      offset = ++consumed;
-    } else {
-      return false;
-    }
-  }
-  while (pattern[index] === '*') index++;
-  return index === pattern.length;
+  if (typeof pattern !== 'string' || pattern.includes('${')) return undefined;
+  return wildcardMatch(value, pattern);
 }
 
 function matchField(item, field, value, ignoreCase = false) {
@@ -51,6 +35,7 @@ function conditionMatch(operator, entries, context) {
     if (actual === null) return negative;
     if (Array.isArray(actual)) return undefined;
     const matches = or(values.map(expected => {
+      if ([actual, expected].some(value => typeof value === 'string' && value.length > MAX_MATCH_LENGTH)) return undefined;
       if (typeof expected === 'string' && expected.includes('${')) return undefined;
       if (operator === 'Bool') {
         if (!['true', 'false'].includes(String(actual)) || !['true', 'false'].includes(String(expected))) return undefined;
@@ -119,10 +104,6 @@ function matchStatements(policies, principal, request, context, resourcePolicy =
   });
 }
 
-function decision(status, id, message, records = [], kind) {
-  return { status, evidence: [{ id, rule: 'R8', message, records, kind, sources: [source] }] };
-}
-
 function equalJson(left, right) {
   if (left === right) return true;
   if (!left || !right || typeof left !== 'object' || typeof right !== 'object'
@@ -132,10 +113,21 @@ function equalJson(left, right) {
     && keys.every(key => Object.hasOwn(right, key) && equalJson(left[key], right[key]));
 }
 
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+  return value;
+}
+
 export function evaluateIam(snapshot, request) {
+  function decision(status, code, message, records = [], kind) {
+    const action = typeof request.action === 'string' ? request.action.toLowerCase() : null;
+    const scope = [request.principalId, action, request.resource, request.resourceAccount, request.scope, canonical(request.context ?? {})];
+    return { status, evidence: [{ id: evidenceId(code, [...records].sort(), ...scope), rule: 'R8', message, records, kind, sources: [source] }] };
+  }
   const principal = (snapshot.principals ?? []).find(item => item.id === request.principalId);
   if (!principal || typeof request.resource !== 'string' || typeof request.action !== 'string') {
-    return decision('unknown', 'R8:iam-request', '未采集完整的 IAM 请求身份、动作或 ARN', [], 'missing-evidence');
+    return decision('unknown', 'R8:iam-request', '未采集完整的 IAM 请求身份、动作或 ARN', [], 'missingEvidence');
   }
   const context = { ...request.context };
   const effectiveArn = principal.roleArn ?? (principal.type === 'iamSession' ? undefined : principal.arn);
@@ -143,7 +135,7 @@ export function evaluateIam(snapshot, request) {
   const resourceAccount = request.resourceAccount ?? inferredAccount;
   const arnKeys = Object.keys(context).filter(key => key.toLowerCase() === 'aws:principalarn');
   if (effectiveArn && arnKeys.some(key => context[key] !== effectiveArn)) {
-    return decision('unknown', 'R8:iam-principal-conflict', 'IAM 请求的 PrincipalArn 与选定主体冲突', [principal.id], 'input-conflict');
+    return decision('unknown', 'R8:iam-principal-conflict', 'IAM 请求的 PrincipalArn 与选定主体冲突', [principal.id], 'inputConflict');
   }
   if (effectiveArn && !arnKeys.length) context['aws:PrincipalArn'] = effectiveArn;
   const candidates = (snapshot.iam ?? []).filter(record =>
@@ -159,13 +151,17 @@ export function evaluateIam(snapshot, request) {
   const ids = [...new Set([...resolved, ...local].map(record => record.id))];
   if (local.length > 1 || (local.length && resolved.length)
       || new Set(resolved.map(record => record.status)).size > 1) {
-    return decision('unknown', 'R8:iam-source-conflict', '同一步骤的 IAM 输入来源重叠或结论冲突', ids, 'input-conflict');
+    return decision('unknown', 'R8:iam-source-conflict', '同一步骤的 IAM 输入来源重叠或结论冲突', ids, 'inputConflict');
   }
   if (resolved.length) {
     const status = resolved[0].status;
-    return decision(status, 'R8:iam-observed', resolved[0].reason ?? '使用该请求的已解析 IAM 证据', ids);
+    if (!['allow', 'deny', 'unknown'].includes(status)) {
+      return decision('unknown', 'R8:iam-required', '已执行的 IAM 检查需要允许、拒绝或不确定证据', ids, 'inputConflict');
+    }
+    const reason = resolved[0].reason;
+    return decision(status, 'R8:iam-observed', typeof reason === 'string' ? reason : '使用该请求的已解析 IAM 证据', ids);
   }
-  if (!local.length) return decision('unknown', 'R8:iam-missing', `未采集 ${request.action} 对 ${request.resource} 的 IAM 证据`, [], 'missing-evidence');
+  if (!local.length) return decision('unknown', 'R8:iam-missing', `未采集 ${request.action} 对 ${request.resource} 的 IAM 证据`, [], 'missingEvidence');
   const { identity, resource, boundary, session, scp, rcp, complete = true } = local[0].policies;
   const evaluate = (policies, isResource = false) => matchStatements(policies, principal, request, context, isResource);
   const identityMatches = evaluate(identity);
@@ -182,7 +178,7 @@ export function evaluateIam(snapshot, request) {
     ...scpLevels.flat(), ...rcpLevels.flat(),
   ].filter(item => item.effect === 'Deny');
   const deny = denies.find(item => item.match === true);
-  if (deny) return decision('deny', 'R8:iam-explicit-deny', deny.sid ? `IAM 显式拒绝（${deny.sid}）` : 'IAM 显式拒绝', ids, 'explicit-deny');
+  if (deny) return decision('deny', 'R8:iam-explicit-deny', deny.sid ? `IAM 显式拒绝（${deny.sid}）` : 'IAM 显式拒绝', ids, 'explicitDeny');
   const allows = (items, fullyCollected = true) => or([
     ...items.filter(item => item.effect === 'Allow').map(item => item.match),
     ...(fullyCollected ? [] : [undefined]),
@@ -192,7 +188,7 @@ export function evaluateIam(snapshot, request) {
   if (scpGate === false) return decision('deny', 'R8:scp-missing-allow', '至少一个适用 SCP 层级没有 Allow', ids);
   const rcpGate = rcp === undefined || rcp.applies === false || (rcp.applies === true && rcp.complete) ? true : undefined;
   if (!resourceAccount && /^arn:[^:]+:s3:::[^/]/.test(request.resource)) {
-    return decision('unknown', 'R8:s3-bucket-account', '未采集 S3 bucket 所属账号，无法确定适用的本地或跨账号 IAM 路径', ids, 'missing-evidence');
+    return decision('unknown', 'R8:s3-bucket-account', '未采集 S3 bucket 所属账号，无法确定适用的本地或跨账号 IAM 路径', ids, 'missingEvidence');
   }
   const boundaryGate = boundary === undefined ? true : allows(boundaryMatches, complete);
   const sessionGate = session === undefined ? true : allows(sessionMatches, complete);
@@ -211,7 +207,7 @@ export function evaluateIam(snapshot, request) {
   const unexpected = !complete || denies.some(item => item.match === undefined);
   const result = and([access, scpGate, rcpGate, unexpected ? undefined : true]);
   if (result === undefined) {
-    return decision('unknown', 'R8:iam-incomplete', 'IAM 策略、条件或组织策略证据不足', ids, 'missing-evidence');
+    return decision('unknown', 'R8:iam-incomplete', 'IAM 策略、条件或组织策略证据不足', ids, 'missingEvidence');
   }
   return decision(result ? 'allow' : 'deny', result ? 'R8:iam-allow' : 'R8:iam-implicit-deny',
     result ? '适用 IAM 授权及限制均通过' : '适用 IAM 授权或权限边界未通过', ids);

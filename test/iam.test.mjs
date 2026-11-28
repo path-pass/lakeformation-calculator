@@ -18,7 +18,7 @@ test('T19 organizational SCP requires Allow at every level and does not erase th
   assert.equal(local({ resource: [resourcePolicy], scp }).status, 'deny');
   assert.equal(local({ resource: [resourcePolicy], scp: { ...scp, levels: [[allow], [allow], [allow]] } }).status, 'allow');
   assert.equal(local({ resource: [resourcePolicy], scp: { ...scp, complete: false } }).status, 'unknown');
-  assert.equal(local({ identity: [allow], scp: { applies: true, levels: [[deny]] } }).evidence[0].kind, 'explicit-deny');
+  assert.equal(local({ identity: [allow], scp: { applies: true, levels: [[deny]] } }).evidence[0].kind, 'explicitDeny');
   assert.equal(local({ resource: [resourcePolicy], rcp: { applies: true, complete: true, levels: [[deny]] } }).status, 'deny');
   assert.equal(local({ resource: [resourcePolicy], rcp: { applies: true, complete: true, levels: [[]] } }).status, 'allow');
 });
@@ -50,7 +50,7 @@ test('T28 resolved and locally evaluated IAM sources for the same request confli
   const data = snapshot([{ status: 'allow' }, { policies: { identity: [deny] } }]);
   const decision = evaluateIam(data, request);
   assert.equal(decision.status, 'unknown');
-  assert.equal(decision.evidence[0].kind, 'input-conflict');
+  assert.equal(decision.evidence[0].kind, 'inputConflict');
   assert.deepEqual(decision.evidence[0].records, ['iam-0', 'iam-1']);
 });
 
@@ -121,9 +121,22 @@ test('the caller context cannot assert a different principal ARN', () => {
     ...request, context: { 'AWS:PRINCIPALARN': wrong },
   });
   assert.equal(decision.status, 'unknown');
-  assert.equal(decision.evidence[0].kind, 'input-conflict');
+  assert.equal(decision.evidence[0].kind, 'inputConflict');
 });
 
 test('SCP that explicitly denies but has unknown applicability cannot veto definitively', () => {
   assert.equal(local({ identity: [allow], scp: { levels: [[deny]] } }).status, 'unknown');
+});
+
+test('u106#5 P2-2 an observed N/A cannot skip an actual IAM request', () => {
+  const result = evaluateIam(snapshot([{ status: 'notApplicable' }]), request);
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.evidence[0].kind, 'inputConflict');
+});
+
+test('u106#7 P3-1 reordering equivalent IAM context keys preserves the evidence ID', () => {
+  const data = snapshot([{ policies: { identity: [allow] } }]);
+  const id = context => evaluateIam(data, { ...request, context }).evidence[0].id;
+  assert.equal(id({ a: 1, b: 2 }), id({ b: 2, a: 1 }));
+  assert.notEqual(id({ a: 1, b: 2 }), id({ a: 1, b: 3 }));
 });

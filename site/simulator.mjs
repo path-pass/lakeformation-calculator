@@ -2,6 +2,8 @@ import { buildGrants, evaluateGrant, permission } from './grants.mjs';
 import { buildRows } from './rows.mjs';
 import { evaluateOperation } from './operations.mjs';
 import { evaluateIam, resourceArn } from './iam.mjs';
+import { simulationBudgetError, simulationWork } from './work-budget.mjs';
+import { evidenceId, recordIds } from './evidence.mjs';
 
 function jsonResult(value, copied = new WeakMap()) {
   if (value === null || typeof value !== 'object') return value;
@@ -19,12 +21,15 @@ export function simulate(snapshot, query) {
   const principals = snapshot.principals;
   const principal = principals.find(item => item.id === query.principalId);
   if (!principal) throw new Error('请选择快照中存在的主体');
+  const work = simulationWork(snapshot);
   const grants = new Map();
   const rows = new Map();
 
   function entries(principalId) {
     if (!grants.has(principalId)) {
       const identity = principals.find(item => item.id === principalId);
+      const error = identity && simulationBudgetError(work, grants.size + 1);
+      if (error) throw new Error(error);
       grants.set(principalId, identity ? buildGrants(snapshot, identity, query) : new Map());
     }
     return grants.get(principalId);
@@ -41,8 +46,10 @@ export function simulate(snapshot, query) {
     permission(id, action, { principalId, grantable = false } = {}) {
       const item = entry(id, principalId);
       if (item) return permission(item, action, grantable);
+      const records = recordIds([id, principalId ?? principal.id]);
       return { status: 'unknown', evidence: [{
-        id: 'R1:resource-unresolved', rule: 'R1', message: '无法定位当前主体或资源', records: [id].filter(Boolean),
+        id: evidenceId('R1:resource-unresolved', records, action, grantable), rule: 'R1',
+        message: '无法定位当前主体或资源', records, kind: 'missingEvidence',
       }] };
     },
     rows(id, principalId = principal.id, internalOptions) {
@@ -77,9 +84,10 @@ export function simulate(snapshot, query) {
       hybrid: item.hybrid,
       lfTags: item.lfTags,
       columnLfTags: item.columnLfTags,
-      rows: item.resource.columns ? api.rows(item.resource.id) : undefined,
+      rows: ['table', 'view'].includes(item.resource.type) && Array.isArray(item.resource.columns)
+        ? api.rows(item.resource.id) : undefined,
       evidence: item.evidence,
     }));
   // Keep shared evidence objects in memory and expand them only when exporting JSON.
-  return jsonResult({ ruleVersion: '1.0.0', schemaVersion: snapshot.schemaVersion, query, resources, operation });
+  return jsonResult({ ruleVersion: '1.1.0', schemaVersion: snapshot.schemaVersion, query, resources, operation });
 }

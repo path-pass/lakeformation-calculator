@@ -159,7 +159,7 @@ test('T12 local LF-TBAC regrant uses the complete expression and a consumer admi
   const offScope = { ...tagged, id: 'jp', tags: { dept: 'sales', area: 'jp' } }
   const exp = { ...db, id: 'e', type: 'lfTagExpression' }
   const snapshot = sample({
-    resources: [catalog, db, tagged, offScope, exp], shares: [share],
+    resources: [catalog, db, tagged, offScope, exp], shares: [{ ...share, resourceId: tagged.id }],
     expressions: [{ id: 'e', expression }],
     grants: [grant('local', p.id, { ...policy(expression), expressionId: 'e' }, ['SELECT'], { grantable: ['SELECT'] }),
       grant('exp-use', p.id, named('e'), ['GRANT_WITH_LF_TAG_EXPRESSION'])],
@@ -206,7 +206,7 @@ test('T13 T14 T15 pending/revoked shares and account paths cap only the delegate
 test('T16 proposed share compatibility uses current versions and preserves existing version-2 share', () => {
   const org = { id: 'ou', account: a, type: 'ou' }
   const own = { ...tbl, tags: { dept: 'sales' } }
-  const snapshot = sample({ principals: [p, bAdmin, account, org], resources: [catalog, db, own], shares: [{ ...share, mechanism: 'glue', producerVersion: 2 }] })
+  const snapshot = sample({ principals: [p, bAdmin, account, org], resources: [catalog, db, own], shares: [{ ...share, mechanism: 'glue', producerVersion: 2, resourceId: own.id }] })
   const namedAccount = grant('proposal', b, named('t'), ['SELECT'], { grantable: ['SELECT'] })
   const tagAccount = { ...namedAccount, selector: policy({ dept: ['sales'] }) }
   assert.equal(propose(snapshot, tagAccount, ownerAdmin, { producerVersion: 2, consumerVersion: 3 }).status, 'deny')
@@ -239,7 +239,7 @@ test('T17 an opted-in person has LF metadata and registered/vending path while o
 
 test('T18 hybrid account opt-in needs parent DB, excludes non-admins, and accepts individual opt-in', () => {
   const snapshot = sample({
-    resources: [catalog, db, { ...tbl, registration: 'hybrid' }], shares: [share],
+    resources: [catalog, db, { ...tbl, registration: 'hybrid' }], shares: [{ ...share, resourceId: tbl.id }],
     grants: [
       grant('comp', 'IAMAllowedPrincipals', named('t'), ['ALL']),
       grant('up', b, allTables, ['SELECT'], { shareId: 's', grantable: ['SELECT'] }),
@@ -556,4 +556,135 @@ test('T02 T40 snapshots agree with GetTable when object or ancestor mapping is d
     assert.notEqual(table.permissions.SELECT?.status, 'allow')
     assert.equal(result.operation.status, 'deny')
   }
+})
+
+test('T13 #5 P2-1 / #7 P2-1 sharing is scoped to the actual table and availability', () => {
+  const other = { ...tbl, id: 'other' }
+  const shared = grant('named', customer.id, named('t'), ['SELECT'], { shareId: share.id })
+  const snapshot = sample({ resources: [catalog, db, tbl, other], grants: [shared], shares: [{ ...share }] })
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'allow')
+  assert.equal(entry(snapshot, 't', customer).share.status, 'allow')
+  assert.deepEqual(entry(snapshot, 't', customer).share.associatedShareIds, [share.id])
+  snapshot.shares[0].resourceId = 'other'
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'deny')
+  assert.equal(entry(snapshot, 't', customer).share.status, 'deny')
+  delete snapshot.shares[0].resourceId
+  snapshot.shares[0].resourceIds = []
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'deny')
+  assert.equal(entry(snapshot, 't', customer).share.status, 'deny')
+  snapshot.shares[0].resourceIds = ['other', 't']
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'allow')
+  assert.ok(entry(snapshot, 't', customer).share.evidence.some(item => item.records?.includes(share.id)))
+  snapshot.shares[0].status = 'revoked'
+  shared.effective = true
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'deny')
+  assert.equal(entry(snapshot, 't', customer).share.status, 'deny')
+})
+
+test('T15 #5 P2-1 a wildcard grant with an unscoped accepted share leaves coverage unknown', () => {
+  const upstream = grant('account', b, allTables, ['SELECT'], { shareId: share.id, grantable: ['SELECT'] })
+  const downstream = grant('delegated', customer.id, named('t'), ['SELECT'], { upstreamId: upstream.id, grantorId: bAdmin.id })
+  const snapshot = sample({ grants: [upstream, downstream], shares: [{ ...share }] })
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'unknown')
+  assert.equal(entry(snapshot, 't', customer).share.status, 'unknown')
+  snapshot.shares[0].resourceId = 't'
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'allow')
+  assert.equal(entry(snapshot, 't', customer).share.status, 'allow')
+})
+
+test('T29 #5 P2-5 wildcard table writes and partial SELECT conflict in both directions', () => {
+  for (const selector of [allTables, { type: 'anyTable', catalogId: 'c' }, policy({ dept: ['sales'] })]) {
+    const partial = grant('partial', p.id, named('t'), ['SELECT'], { columns: { include: ['id'] }, order: 2 })
+    const write = grant('write', p.id, selector, ['INSERT'], { order: 1 })
+    const snapshot = sample({ resources: [catalog, db, { ...tbl, tags: { dept: 'sales' } }], grants: [write] })
+    assert.equal(propose(snapshot, partial, ownerAdmin).status, 'deny', selector.type)
+    snapshot.grants = [partial]
+    assert.equal(propose(snapshot, write, ownerAdmin).status, 'deny', selector.type)
+    snapshot.grants = [partial, write]
+    assert.equal(can(snapshot, 't', 'SELECT'), 'deny', selector.type)
+    assert.equal(can(snapshot, 't', 'INSERT'), 'allow', selector.type)
+  }
+})
+
+test('T17 #5 P2-6 / #7 P2-2 registered location mode has identical Hybrid consequences without duplicated table fields', () => {
+  const table = { ...tbl, registration: undefined, locationUri: 's3://bucket/warehouse/table', locationId: 'leaf' }
+  const parent = { id: 'prefix', prefix: 's3://bucket', mode: 'hybrid', region, account: a }
+  const registered = { id: 'leaf', prefix: 's3://bucket/warehouse', mode: 'lf', region, account: a }
+  const grants = [grant('compat', 'IAMAllowedPrincipals', named('t'), ['ALL'])]
+  const snapshot = sample({ resources: [catalog, db, table], locations: [parent, registered], grants })
+  const actual = entry(snapshot).hybrid
+  assert.equal(actual.metadata, 'unknown')
+  assert.equal(actual.storage, 'unknown')
+  table.registration = 'lf'
+  assert.deepEqual(entry(snapshot).hybrid, actual)
+  delete table.registration
+  delete table.locationId
+  assert.deepEqual(entry(snapshot).hybrid, actual)
+  table.registration = 'unregistered'
+  const conflict = entry(snapshot).hybrid
+  assert.equal(conflict.storage, 'unknown')
+  assert.equal(conflict.metadata, 'unknown')
+  assert.ok(conflict.evidence.some(item => item.kind === 'inputConflict' && item.records.includes(registered.id)))
+  snapshot.shares = [{ ...share, resourceId: table.id }]
+  grants.push(grant('shared', customer.id, named(table.id), ['SELECT'], { shareId: share.id }))
+  assert.equal(can(snapshot, 't', 'SELECT', customer), 'unknown')
+})
+
+test('T11 #5 P2-12 / #7 P2-6 grant-option scopes survive JSON export apart from broader usable columns', () => {
+  const table = { ...tbl, columns: tbl.columns.map(column => column.name === 'id' ? { ...column, tags: { dept: 'sales' } } : column) }
+  const snapshot = sample({
+    resources: [catalog, db, table],
+    grants: [
+      grant('usable', p.id, named('t'), ['SELECT']),
+      grant('lf-tag-option', p.id, policy({ dept: ['sales'] }), ['SELECT'], { grantable: ['SELECT'] }),
+      grant('disputed-option', p.id, named('t'), ['SELECT'], { grantable: ['SELECT'], columns: { include: ['total'] } }),
+    ],
+  })
+  assert.deepEqual(new Set(selected(snapshot)), new Set(['id', 'total', 'secret']))
+  const result = simulate(snapshot, { principalId: p.id })
+  const option = result.resources.find(item => item.resource.id === 't').permissions.SELECT.grantable
+  assert.equal(option.status, 'allow')
+  assert.deepEqual(option.columns, ['id'])
+  assert.deepEqual(option.scopes.map(({ status, columns, predicates }) => ({ status, columns, predicates })), [
+    { status: 'allow', columns: ['id'], predicates: [] },
+    { status: 'unknown', columns: ['total'], predicates: [] },
+  ])
+  assert.ok(option.scopes[0].evidence.some(item => item.records?.includes('lf-tag-option')))
+  assert.ok(option.scopes[1].evidence.some(item => item.kind === 'documentConflict'))
+  assert.equal(option.scopes[0].recipientScope.account, a)
+  assert.ok(option.scopes[0].iamPrerequisites.some(item => item.action === 'lakeformation:GrantPermissions' && item.status === 'unknown'))
+})
+
+test('T22 #7 P2-4 grants recognize equivalent request attribute shapes without inventing missing values', () => {
+  const snapshot = sample({ grants: [grant('abac', p.id, named('t'), ['ALTER'], { condition: { tags: { department: ['sales'] } } })] })
+  for (const attributes of [{ 'context.iam.department': 'sales' }, { iam: { department: 'sales' } }]) {
+    assert.equal(permission(entry(snapshot, 't', p, { context: { attributes } }), 'ALTER').status, 'allow')
+  }
+  assert.equal(permission(entry(snapshot, 't', p, { context: { attributes: {} } }), 'ALTER').status, 'unknown')
+  assert.equal(permission(entry(snapshot, 't', p, { context: { attributes: { 'context.iam.department': null } } }), 'ALTER').status, 'deny')
+})
+
+test('T03 #6 P2-4 / #7 P2-7 malformed LF-Tag values and empty saved expressions do not grant SELECT', () => {
+  const table = { ...tbl, tags: { department: 42 } }
+  const snapshot = sample({ resources: [catalog, db, table], grants: [grant('tbac', p.id, policy({ department: ['42'] }), ['SELECT'])] })
+  assert.notEqual(can(snapshot, 't', 'SELECT'), 'allow')
+  for (const field of ['expression', 'tags', 'body']) {
+    snapshot.expressions = [{ id: 'exp', catalogId: 'c', [field]: {} }]
+    snapshot.grants[0].selector = { type: 'tagPolicy', resourceType: 'table', expressionId: 'exp' }
+    assert.equal(can(snapshot, 't', 'SELECT'), 'unknown', field)
+  }
+})
+
+test('T36 follows known Catalog ancestry with no redundant table or UDF catalogId', () => {
+  const scopedTable = { ...tbl, catalogId: undefined }
+  const udf = { ...tbl, id: 'u', type: 'udf', governanceMode: 'LAKE_FORMATION', principalId: 'function', defaultSelect: true, catalogId: undefined }
+  const functionIdentity = { ...p, id: 'function', type: 'udf' }
+  const snapshot = sample({ principals: [p, functionIdentity], resources: [catalog, db, scopedTable, udf] })
+  assert.equal(can(snapshot, 't', 'SELECT', functionIdentity), 'allow')
+})
+
+test('T26 imported filtered ALL cannot produce whole-table access', () => {
+  const snapshot = sample({ grants: [grant('unusable', p.id, named('t'), ['ALL'], { columns: { include: ['id'] } })] })
+  assert.equal(can(snapshot, 't', 'ALL'), 'deny')
+  assert.equal(can(snapshot, 't', 'INSERT'), 'deny')
 })

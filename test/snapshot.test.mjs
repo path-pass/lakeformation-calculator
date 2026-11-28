@@ -37,3 +37,124 @@ test('an invalid location schema is rejected before it can replace the working s
   const invalid = { ...valid, locations: [{ id: 'bad', columns: 'incorrect' }] };
   assert.throws(() => parseSnapshot(JSON.stringify(invalid)), /locations\[0\].columns/);
 });
+
+test('u106#7 P2-7 invalid LF-Tag assignments identify the resource or column field', () => {
+  const snapshot = structuredClone(valid);
+  snapshot.resources[1].tags = { department: 42 };
+  snapshot.resources[2].columns = [{ name: 'id', type: 'int', tags: { level: [false] } }];
+  assert.match(validateSnapshot(snapshot).join('\n'), /resources\[1\]\.tags\.department/);
+  assert.match(validateSnapshot(snapshot).join('\n'), /resources\[2\]\.columns\[0\]\.tags\.level/);
+  snapshot.resources[1].tags = { department: 'sales' };
+  snapshot.resources[2].columns[0].tags = { level: ['low', 'normal'] };
+  assert.deepEqual(parseSnapshot(JSON.stringify(snapshot)), snapshot);
+});
+
+test('u106#6 P2-4 every saved LF-Tag expression shape validates its nonempty body', () => {
+  for (const field of ['expression', 'tags', 'body']) {
+    const snapshot = { ...valid, expressions: [{ id: 'saved', [field]: {} }] };
+    assert.throws(() => parseSnapshot(JSON.stringify(snapshot)), new RegExp('expressions\\[0\\]\\.' + field));
+    assert.throws(() => parseSnapshot(JSON.stringify({
+      ...valid, resources: [...valid.resources, { ...valid.resources[0], id: 'expression', type: 'lfTagExpression', [field]: {} }],
+    })), new RegExp('resources\\[3\\]\\.' + field));
+    snapshot.expressions[0][field] = { department: ['sales'] };
+    assert.deepEqual(parseSnapshot(JSON.stringify(snapshot)), snapshot);
+  }
+});
+
+test('u106#5 P2-1 explicitly scoped shares must declare resource IDs as strings', () => {
+  assert.throws(() => parseSnapshot(JSON.stringify({ ...valid, shares: [{ id: 's', resourceIds: 'other' }] })),
+    /shares\[0\]\.resourceIds/);
+  assert.doesNotThrow(() => parseSnapshot(JSON.stringify({ ...valid, shares: [{ id: 's', resourceIds: [] }] })));
+});
+
+test('u106#6 P2-3 Glue type bounds apply to Catalog and RLS attachment columns', () => {
+  const deep = 'array<'.repeat(17) + 'int' + '>'.repeat(17);
+  const snapshot = structuredClone(valid);
+  snapshot.resources[2].columns = [{ name: 'id', type: deep }];
+  snapshot.rlsPolicies = [{ id: 'p', attachmentColumns: [{ name: 'id', type: 'a'.repeat(513) }] }];
+  assert.match(validateSnapshot(snapshot).join('\n'), /resources\[2\]\.columns\[0\]\.type/);
+  assert.match(validateSnapshot(snapshot).join('\n'), /rlsPolicies\[0\]\.attachmentColumns\[0\]\.type/);
+  snapshot.resources[2].columns[0].type = 'array<array<int>>';
+  snapshot.rlsPolicies[0].attachmentColumns[0].type = 'array<int>';
+  assert.deepEqual(parseSnapshot(JSON.stringify(snapshot)), snapshot);
+});
+
+test('u106#6 P2-2 limits explicit comparison fields and preserves long uninterpreted parameters', () => {
+  const snapshot = structuredClone(valid);
+  snapshot.resources[2].parameters = { 'avro.schema.literal': 'x'.repeat(4200) };
+  assert.deepEqual(parseSnapshot(JSON.stringify(snapshot)), snapshot);
+  snapshot.resources[2].location = 's3://bucket/' + 'x'.repeat(4096);
+  snapshot.iam = [{ id: 'iam', principalId: 'p', action: 's3:GetObject', resource: '*',
+    policies: { identity: [{ Effect: 'Allow', Action: '*', Resource: 'x'.repeat(4097) }] } }];
+  snapshot.samples = { l: [{ id: 'x'.repeat(4097) }] };
+  const errors = validateSnapshot(snapshot).join('\n');
+  assert.match(errors, /resources\[2\]\.location/);
+  assert.match(errors, /iam\[0\]\.policies\.identity\[0\]\.Resource/);
+  assert.match(errors, /samples\.l\[0\]\.id/);
+});
+
+function sampleSnapshot(columns, rows, grants = []) {
+  return {
+    ...valid,
+    resources: [...valid.resources, {
+      ...valid.resources[2], id: 't', type: 'table',
+      columns: Array.from({ length: columns }, (_, index) => ({ name: 'c' + index, type: 'int' })),
+    }],
+    grants,
+    samples: { t: Array.from({ length: rows }, () => ({})) },
+  };
+}
+
+test('u106#5 P3-2 / u106#6 P2-1 bounds total preview cells across resources', () => {
+  const baseline = sampleSnapshot(100, 100);
+  assert.equal(parseSnapshot(JSON.stringify(baseline)).samples.t.length, 100);
+  const excess = sampleSnapshot(100, 101);
+  assert.throws(() => parseSnapshot(JSON.stringify(excess)), /样本单元格.*10000/);
+});
+
+test('u106#6 P2-1 bounds row work multiplied by possible grants and total authorization paths', () => {
+  const forTable = Array.from({ length: 21 }, (_, index) => ({
+    id: 'grant-' + index, principalId: 'p', permissions: ['SELECT'], selector: { type: 'named', resourceId: 't' },
+  }));
+  assert.throws(() => parseSnapshot(JSON.stringify(sampleSnapshot(50, 50, forTable))), /样本.*授权路径/);
+  const broad = {
+    ...valid,
+    resources: [...valid.resources, ...Array.from({ length: 60 }, (_, index) =>
+      ({ ...valid.resources[2], type: 'table', id: 'table-' + index }))],
+    grants: Array.from({ length: 60 }, (_, index) => ({
+      id: 'grant-' + index, principalId: 'p', permissions: ['ALL'], selector: { type: 'allTables', databaseId: 'd' },
+    })),
+  };
+  assert.throws(() => parseSnapshot(JSON.stringify(broad)), /授权路径.*12000/);
+});
+
+test('u106#6 P2-1 locations cannot introduce synthetic sample schemas', () => {
+  const snapshot = { ...valid, locations: [{ id: 'synthetic', columns: [{ name: 'id', type: 'int' }] }] };
+  assert.throws(() => parseSnapshot(JSON.stringify(snapshot)), /locations\[0\]\.columns/);
+});
+
+test('u106#6 P2-1 deep authorization chains are rejected before calculation', () => {
+  const grants = Array.from({ length: 33 }, (_, index) => ({
+    id: 'chain-' + index, ...(index ? { upstreamId: 'chain-' + (index - 1) } : {}),
+    principalId: 'p', permissions: ['SELECT'], selector: { type: 'named', resourceId: 't' },
+  }));
+  assert.throws(() => parseSnapshot(JSON.stringify(sampleSnapshot(1, 0, grants))), /授权链.*32/);
+  assert.doesNotThrow(() => parseSnapshot(JSON.stringify(sampleSnapshot(1, 0, grants.slice(1)))));
+});
+
+test('u106#6 P2-1 imported IAM evidence reasons are renderable text', () => {
+  const iam = [{ id: 'iam', principalId: 'p', action: 's3:GetObject', resource: '*',
+    status: 'allow', reason: { toString: [] } }];
+  assert.throws(() => parseSnapshot(JSON.stringify({ ...valid, iam })), /iam\[0\]\.reason/);
+  iam[0].reason = '合成授权记录';
+  assert.doesNotThrow(() => parseSnapshot(JSON.stringify({ ...valid, iam })));
+});
+
+test('u106#6 P2-1 malformed link and registration IDs cannot reach rendered evidence', () => {
+  const snapshot = structuredClone(valid);
+  snapshot.resources[2].targetId = { toString: [] };
+  snapshot.resources[2].locationId = { toString: [] };
+  const errors = validateSnapshot(snapshot).join('\n');
+  assert.match(errors, /resources\[2\]\.targetId/);
+  assert.match(errors, /resources\[2\]\.locationId/);
+});

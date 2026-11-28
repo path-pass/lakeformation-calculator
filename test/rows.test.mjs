@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRows, evaluatePredicate, validatePredicate } from '../site/rows.mjs';
+import { buildGrants } from '../site/grants.mjs';
+import { buildRows, evaluatePredicate, isBoundedColumnType, validateAttachmentColumns, validatePredicate } from '../site/rows.mjs';
 
 const table = {
   id: 't', type: 'table', account: 'A', parentId: 'd',
@@ -255,12 +256,14 @@ test('T34 stale/partial share evidence does not manufacture a direct override', 
     resources: [table], rlsPolicies: policies, rlsAttachments: [direct, consumer], shares,
     samples: { t: rows }, completeness: { rlsAttachments: 'complete', shares: 'complete' },
   }, foreign, { resource: table, select, missing: { status: 'deny', evidence: [] } });
-  const accepted = run([{ id: 's', status: 'accepted', producerAccount: 'A', consumerAccount: 'B' }]);
+  const accepted = run([{ id: 's', status: 'accepted', producerAccount: 'A', consumerAccount: 'B', resourceId: 't' }]);
   assert.deepEqual(statuses(accepted), ['allow', 'allow', 'deny', 'deny', 'deny']);
   assert.ok(accepted.columns.id.evidence.some(item => item.sources?.some(source => source.url.includes('rls-policies-cross-account'))));
   for (const shares of [[], [{ id: 's', status: 'pending' }], [{ id: 's', status: 'accepted', available: false }]]) {
     assert.deepEqual(statuses(run(shares)), ['allow', 'deny', 'allow', 'deny', 'deny']);
   }
+  const unscoped = run([{ id: 's', status: 'accepted', producerAccount: 'A', consumerAccount: 'B' }]);
+  assert.deepEqual(statuses(unscoped), rows.map(() => 'unknown'));
 });
 
 test('T10 rejects DCF predicates on tables containing unsupported types or reserved names', () => {
@@ -280,4 +283,118 @@ test('T23 conditions use exact attributes; an unobserved FALSE policy keeps its 
   assert.ok(statuses(result).every(status => status === 'unknown'));
   assert.equal(result.columns.id.predicate, 'FALSE');
   assert.ok(result.columns.id.evidence.some(item => item.kind === 'missingEvidence'));
+});
+
+test('u106#5 P2-1 a share for another table cannot authorize a producer RLS override', () => {
+  const policies = [policy('all', 'TRUE', []), policy('sales', "dept = 'sales'", ['dept'])];
+  const direct = { ...attachment('direct', 'all', 'A', 'principal', 'p'), shareId: 's' };
+  const consumer = attachment('consumer', 'sales', 'B', 'principal', 'p');
+  const run = resourceIds => buildRows({
+    resources: [table], rlsPolicies: policies, rlsAttachments: [direct, consumer],
+    shares: [{ id: 's', resourceIds, status: 'accepted', producerAccount: 'A', consumerAccount: 'B' }],
+    samples: { t: rows }, completeness: { rlsAttachments: 'complete', shares: 'complete' },
+  }, foreign, { resource: table, select: [path('select', ['id'])], missing: { status: 'deny', evidence: [] } });
+  assert.deepEqual(statuses(run(['other'])), ['allow', 'deny', 'allow', 'deny', 'deny']);
+  assert.deepEqual(statuses(run(['t', 'other'])), rows.map(() => 'allow'));
+});
+
+test('u106#5 P2-1 an active named grant establishes an unscoped share for RLS', () => {
+  const share = { id: 'share', status: 'accepted', producerAccount: 'A', consumerAccount: 'B' };
+  const grant = { id: 'grant', principalId: 'p', permissions: ['SELECT'], effective: true,
+    shareId: share.id, selector: { type: 'named', resourceId: 't' } };
+  const snapshot = {
+    resources: [table], principals: [foreign], grants: [grant], shares: [share],
+    rlsPolicies: [policy('us', "region = 'US'")],
+    rlsAttachments: [{ ...attachment('direct', 'us', 'A', 'principal', 'p'), shareId: share.id }],
+    samples: { t: rows }, completeness: { grants: 'complete', rlsAttachments: 'complete', shares: 'complete' },
+  };
+  const run = () => buildRows(snapshot, foreign, buildGrants(snapshot, foreign).get('t'));
+  assert.deepEqual(statuses(run()), ['allow', 'allow', 'deny', 'deny', 'deny']);
+  delete grant.shareId;
+  assert.deepEqual(statuses(run()), rows.map(() => 'unknown'));
+});
+
+test('u106#5 P2-8 every RLS FROM and JOIN must have a resolvable reference', () => {
+  const validate = predicate => validatePredicate(predicate, table, { mode: 'RLS' });
+  const known = validate('EXISTS (SELECT 1 FROM da.t a JOIN da.second b ON b.id=a.id WHERE EXISTS (SELECT 1 FROM dc.third))');
+  assert.equal(known.status, 'allow');
+  assert.deepEqual(known.referenceTables, [['da', 't'], ['da', 'second'], ['dc', 'third']]);
+  assert.equal(known.referencesResolved, true);
+  const quoted = validate('EXISTS (SELECT EXTRACT(YEAR FROM a.day) FROM "da.with.dot"."t" a, db.second)');
+  assert.deepEqual(quoted.referenceTables, [['da.with.dot', 't'], ['db', 'second']]);
+  assert.equal(quoted.referencesResolved, true);
+  assert.equal(validate('EXISTS (SELECT 1 FROM da.t JOIN unqualified b ON b.id = da.t.id)').status, 'deny');
+  const derived = validate('EXISTS (SELECT 1 FROM da.t JOIN VALUES(1) b ON b.id = da.t.id)');
+  assert.equal(derived.status, 'unknown');
+  assert.equal(derived.referencesResolved, false);
+});
+
+test('u106#5 P2-9 direct RLS attachment rejects known column or type mismatch', () => {
+  const policy = type => ({ attachmentColumns: [{ name: 'id', type }] });
+  const check = (object, target = table) => validateAttachmentColumns(object, target).status;
+  assert.equal(check(policy('integer')), 'allow');
+  assert.equal(check(policy('bigint')), 'deny');
+  assert.equal(check(policy('struct')), 'unknown');
+  assert.equal(check({ attachmentColumns: [{ name: 'no_such_column', type: 'string' }] }), 'deny');
+  assert.equal(check(policy('int'), { ...table, columns: undefined }), 'unknown');
+});
+
+test('u106#6 P2-2 row string matching limits excessive operands and preserves SQL wildcards and trimming', () => {
+  assert.equal(evaluatePredicate("region LIKE 'A%'", table, { region: 'A'.repeat(4097) }).status, 'unknown');
+  const wildcard = "region LIKE '%" + 'A'.repeat(1024) + "B'";
+  const expensive = evaluatePredicate(wildcard, table, { region: 'A'.repeat(4096) });
+  assert.equal(expensive.status, 'unknown');
+  assert.ok(expensive.evidence.some(item => item.kind === 'inputLimit'));
+  assert.equal(evaluatePredicate('region LIKE \'A_%DE\'', table, { region: 'A😀BYDE' }).status, 'allow');
+  assert.equal(evaluatePredicate('region LIKE \'A_%DE\'', table, { region: 'ADE' }).status, 'deny');
+  const char = { ...table, columns: [{ name: 'region', type: 'char(2)' }] };
+  assert.equal(evaluatePredicate("region = 'US'", char, { region: 'US    ' }).status, 'allow');
+  assert.equal(evaluatePredicate("TRIM(region) = 'US'", table, { region: '  US  ' }, { mode: 'RLS' }).status, 'allow');
+});
+
+test('u106#6 P2-3 bounds recursive types for predicates and RLS attachment schema', () => {
+  const nestedType = depth => 'array<'.repeat(depth) + 'int' + '>'.repeat(depth);
+  assert.equal(isBoundedColumnType(nestedType(16)), true);
+  assert.equal(isBoundedColumnType(nestedType(17)), false);
+  assert.equal(isBoundedColumnType('x'.repeat(513)), false);
+  const type = nestedType(200);
+  const resource = { ...table, columns: [{ name: 'id', type }] };
+  assert.equal(validatePredicate('id IS NULL', resource, { mode: 'RLS' }).status, 'unknown');
+  assert.equal(validateAttachmentColumns({ attachmentColumns: resource.columns }, resource).status, 'unknown');
+});
+
+test('u106#7 P2-3 RLS reference binding checks the object and its Glue ancestors', () => {
+  const predicate = 'EXISTS (SELECT 1 FROM db.ref)';
+  const policies = [policy('bound', predicate, [], { referenceTableIds: ['r'] })];
+  const attachments = [attachment('attachment', 'bound', 'A', 'default')];
+  const reference = { ...table, id: 'r', name: 'ref', parentId: 'db' };
+  const database = { id: 'db', account: 'A', name: 'db', type: 'database' };
+  const query = { context: { predicateResults: [
+    { id: 'old-allow', principalId: 'p', resourceId: 't', mode: 'RLS', predicate, sampleIndex: 0, status: 'allow' },
+  ] } };
+  const run = (r, db) => scenario([path('select', ['id'])], {
+    resources: [table, r, db], policies, attachments, query,
+  }).samples[0].cells.id.status;
+  assert.equal(run(reference, database), 'allow');
+  assert.equal(run({ ...reference, status: 'deleted' }, database), 'deny');
+  assert.equal(run(reference, { ...database, mappingStatus: 'deleted' }), 'deny');
+  assert.equal(run({ ...reference, sourceStatus: 'deleted' }, database), 'allow');
+});
+
+test('u106#7 P2-4 RLS condition and predicate share effective request and principal attributes', () => {
+  const predicate = 'dept = ${context.iam.department}';
+  const conditional = { ...attachment('condition', 'dept', 'A', 'default'), condition: { tags: { department: ['sales'] } } };
+  const query = context => ({ context });
+  const principal = { ...local, tags: { department: 'finance' }, sessionTags: { department: 'sales' } };
+  const run = (context, p = principal, attachments = [conditional]) => scenario([path('select', ['id'])], {
+    policies: [policy('dept', predicate, ['dept'])], attachments, principal: p, query: query(context),
+  });
+  const expected = ['allow', 'deny', 'allow', 'deny', 'deny'];
+  assert.deepEqual(statuses(run({})), expected);
+  assert.deepEqual(statuses(run({ attributes: { 'context.iam.department': 'sales' } }, local)), expected);
+  assert.deepEqual(statuses(run({ attributes: { context: { iam: { department: 'sales' } } } }, local)), expected);
+  const defaultAttachment = [attachment('default', 'dept', 'A', 'default')];
+  assert.deepEqual(statuses(run({ attributesComplete: true }, local, defaultAttachment)), rows.map(() => 'deny'));
+  assert.deepEqual(statuses(run({ attributesComplete: false }, local, defaultAttachment)), rows.map(() => 'unknown'));
+  assert.deepEqual(statuses(run({ attributes: { department: null } }, principal, defaultAttachment)), rows.map(() => 'deny'));
 });

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { evaluateOperation } from '../site/operations.mjs'
 import { simulate } from '../site/simulator.mjs'
+import { resourceArn } from '../site/iam.mjs'
+import { demoQuery, demoSnapshot } from '../site/demo.mjs'
 
 const principal = { id: 'p', type: 'iamRole', account: 'B' }
 const region = 'us-east-1'
@@ -157,12 +159,13 @@ test('T27 Athena reports source column eligibility separately from execution pre
 
 test('T27 default database and external Catalog checks do not invalidate source authorization', () => {
   const object = { ...table, registration: 'lf' }
-  const changes = { resources: [catalog, database, object], iam: request => request.action === 'athena:GetDataCatalog' ? deny : allow }
-  const operation = { ...athena, defaultDatabaseId: 'd', externalCatalogArn: 'external' }
+  const defaultDatabase = resource('default', 'database', 'c')
+  const changes = { resources: [catalog, database, object, defaultDatabase], iam: request => request.action === 'athena:GetDataCatalog' ? deny : allow }
+  const operation = { ...athena, defaultDatabaseId: defaultDatabase.id, externalCatalogArn: 'external' }
   const result = scenario(operation, changes)
   assert.equal(step(result, 'source'), 'allow')
   assert.equal(step(result, 'externalCatalog'), 'deny')
-  assert.equal(step(scenario(operation, { ...changes, entries: { d: { metadata: deny } } }), 'defaultDatabase'), 'deny')
+  assert.equal(step(scenario(operation, { ...changes, entries: { default: { metadata: deny } } }), 'defaultDatabase'), 'deny')
 })
 
 test('T37 additional Identity Center workgroup gates apply to the appropriate mode', () => {
@@ -211,7 +214,7 @@ test('T24 file vending grants READ or READWRITE independently of caller S3 IAM a
 test('T24 EMR does not conflate file vending with final file access', () => {
   const operation = {
     type: 'EmrS3GetObject', path: table.location + '/file', executionPrincipalId: 'job',
-    lakeFormationPlugin: true, encrypted: false, evidence: { s3AccessGrants: 'notApplicable' }
+    lakeFormationPlugin: true, engineVersion: '7.13.0', encrypted: false, evidence: { s3AccessGrants: 'notApplicable' }
   }
   const location = { id: 'loc', prefix: table.location, mode: 'lf', ownerRegistered: false }
   const changes = { resources: [catalog, database, { ...table, registration: 'lf', format: 'hive' }], locations: [location] }
@@ -245,7 +248,7 @@ test('T38 and T43 P2-6 every reference table needs registration, GetTable and gr
 })
 
 test('T38 policy metadata and policy attachments have different LF checks', () => {
-  const policy = resource('policy', 'rlsPolicy', 'c')
+  const policy = resource('policy', 'rlsPolicy', 'c', { attachmentColumns: [] })
   const changes = { resources: [catalog, database, table, policy], permissions: { 't:ALL:grantable': deny } }
   assert.equal(scenario({ type: 'ListRLSPolicies', targetId: 'policy' }, changes).status, 'allow')
   assert.equal(scenario({ type: 'ListRLSPolicyAttachments', targetId: 'policy', tableId: 't' }, changes).status, 'deny')
@@ -253,19 +256,12 @@ test('T38 policy metadata and policy attachments have different LF checks', () =
 })
 
 test('T44 P2-1 ordinary cross-account views require all underlying shares and same-name links', () => {
-  const base = { ...table, account: 'A' }
-  const view = resource('v', 'view', 'd', {
-    columns, account: 'A', viewType: 'athena', viewRangeKnown: true,
-    baseTables: [{ tableId: 't', columns: ['id'], linkId: 'tl', shared: true }]
-  })
-  const viewLink = resource('vl', 'tableLink', 'd', { name: 'v', targetId: 'v' })
-  const tableLink = resource('tl', 'tableLink', 'd', { name: 't', targetId: 't' })
-  const execute = (object, link) => scenario({ ...athena, targetId: 'vl' }, {
-    resources: [catalog, database, base, object, viewLink, link]
-  })
-  assert.equal(step(execute(view, tableLink), 'source'), 'allow')
-  assert.equal(step(execute(view, { ...tableLink, name: 'different' }), 'source'), 'deny')
-  assert.equal(step(execute({ ...view, baseTables: [{ ...view.baseTables[0], shared: false }] }, tableLink), 'source'), 'deny')
+  const { run, glueRead, baseLink, viewLink } = crossAccountAthena()
+  const query = { targetId: viewLink.id }
+  assert.equal(step(run(query), 'source'), 'allow')
+  baseLink.name = 'different'
+  glueRead(baseLink)
+  assert.equal(step(run(query), 'source'), 'deny')
 })
 
 test('T45 Glue Spark FGAC applies the same-name link requirement independently of Glue metadata', () => {
@@ -399,7 +395,7 @@ test('T38 expression creation uses LF-Tag vocabulary records and value-scoped gr
 })
 
 test('T38 full data lake administrator may manage local RLS policy attachments with request IAM', () => {
-  const policy = resource('policy', 'rlsPolicy', 'c')
+  const policy = resource('policy', 'rlsPolicy', 'c', { attachmentColumns: [] })
   const snapshot = {
     schemaVersion: 1, resources: [catalog, database, table, policy], principals: [{ ...principal, admin: 'full' }],
     grants: [], iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:AttachRLSPolicy', resource: '*', status: 'allow' }],
@@ -501,4 +497,240 @@ test('T16 a cross-account grant requires request RAM readiness for recipient ARN
       principalId: 'p', region, operation: { ...operation, ramReady: true }
     }).operation.status, 'allow')
   }
+})
+
+test('#5 P2-3 T27 Athena cannot substitute a different authorized database for default', () => {
+  const snapshot = structuredClone(demoSnapshot)
+  const [root] = snapshot.resources
+  const wrongCatalog = { ...root, id: 'wrong-catalog', name: 'other-catalog' }
+  const wrongRegion = { ...root, id: 'wrong-region', region: 'us-east-1' }
+  const wrongAccount = { ...root, id: 'wrong-account', account: '222233334444' }
+  const extras = [wrongCatalog, wrongRegion, wrongAccount].map(parent => ({
+    ...snapshot.resources.find(item => item.id === 'default'), id: parent.id + '-default', parentId: parent.id,
+    account: parent.account, region: parent.region
+  }))
+  snapshot.resources.push(wrongCatalog, wrongRegion, wrongAccount, ...extras)
+  const check = defaultDatabaseId => simulate(snapshot, {
+    ...demoQuery, operation: { ...demoQuery.operation, defaultDatabaseId }
+  }).operation
+  assert.equal(check('default').status, 'allow')
+  for (const item of ['retail', ...extras.map(database => database.id)]) {
+    const result = check(item)
+    assert.equal(step(result, 'defaultDatabase'), 'deny')
+    assert.equal(result.steps.find(step => step.id === 'defaultDatabase').evidence[0].kind, 'inputConflict')
+  }
+  snapshot.grants = snapshot.grants.filter(grant => grant.id !== 'g-default')
+  assert.equal(step(check('default'), 'defaultDatabase'), 'deny')
+})
+
+test('#5 P2-4 T33 Glue checks the requested database and Catalog before using target permissions', () => {
+  const otherCatalog = resource('other-catalog', 'catalog')
+  const otherDb = resource('other-db', 'database', otherCatalog.id)
+  const otherTable = { ...table, id: 'other-table', parentId: otherDb.id }
+  const resources = [catalog, database, table, otherCatalog, otherDb, otherTable]
+  for (const type of ['GetTable', 'UpdateTable', 'DeleteTable']) {
+    const operation = { type, databaseId: 'd', targetId: otherTable.id }
+    assert.equal(scenario(operation, { resources }).status, 'deny')
+    assert.equal(scenario({ ...operation, databaseId: otherDb.id, catalogId: 'c' }, { resources }).status, 'deny')
+    assert.equal(scenario({ ...operation, databaseId: otherDb.id, catalogId: otherCatalog.id }, { resources }).status, 'allow')
+  }
+})
+
+function crossAccountAthena() {
+  const producer = resource('producer', 'catalog', undefined, { account: '111122223333' })
+  const consumer = { ...catalog, account: '222233334444' }
+  const caller = { ...principal, account: consumer.account }
+  const db = { ...database, account: producer.account, parentId: producer.id }
+  const base = { ...table, account: producer.account, parentId: db.id }
+  const view = resource('v', 'view', db.id, {
+    columns, account: producer.account, viewType: 'athena', viewRangeKnown: true,
+    baseTables: [{ tableId: base.id, columns: ['id'], linkId: 'base-link' }]
+  })
+  const localDb = resource('consumer-db', 'database', consumer.id, { account: consumer.account })
+  const dbLink = resource('db-link', 'databaseLink', consumer.id, { account: consumer.account, targetId: db.id })
+  const link = (id, item) => resource(id, 'tableLink', localDb.id, {
+    account: consumer.account, name: item.name, targetId: item.id
+  })
+  const baseLink = link('base-link', base)
+  const viewLink = link('view-link', view)
+  const resources = [producer, db, base, view, consumer, localDb, dbLink, baseLink, viewLink]
+  const grant = (id, target, permission, shareId) => ({
+    id, principalId: caller.id, selector: { type: 'named', resourceId: target }, permissions: [permission], shareId
+  })
+  const share = id => ({
+    id, status: 'accepted', producerAccount: producer.account, consumerAccount: consumer.account, region
+  })
+  const snapshot = {
+    schemaVersion: 1, resources, principals: [caller],
+    grants: [
+      grant('read-base', base.id, 'SELECT', 'share-base'), grant('read-view', view.id, 'SELECT', 'share-view'),
+      grant('read-db-link', dbLink.id, 'DESCRIBE'), grant('read-base-link', baseLink.id, 'DESCRIBE'),
+      grant('read-view-link', viewLink.id, 'DESCRIBE')
+    ],
+    shares: [share('share-base'), share('share-view')],
+    iam: [],
+    completeness: { resources: 'complete', grants: 'complete', rlsAttachments: 'complete', shares: 'complete' }
+  }
+  const workgroupArn = 'arn:aws:athena:' + region + ':' + caller.account + ':workgroup/w'
+  const iam = (action, arn, scope) => snapshot.iam.push({
+    id: 'iam-' + snapshot.iam.length, principalId: caller.id, action, resource: arn, scope, status: 'allow'
+  })
+  const glueRead = item => iam('glue:GetTable', resourceArn(item, resources))
+  resources.forEach(glueRead)
+  iam('s3:GetObject', 'arn:aws:s3:::example/orders', 'sourceStorage')
+  iam('athena:StartQueryExecution', workgroupArn, 'startQuery')
+  const operation = { ...athena, workgroupArn }
+  const run = extra => simulate(snapshot, { principalId: caller.id, region, operation: { ...operation, ...extra } }).operation
+  return { run, snapshot, glueRead, view, viewLink, baseLink, dbLink }
+}
+
+test('#5 P2-7 T13 Athena accesses a shared table through a readable database link', () => {
+  const { run, dbLink, viewLink } = crossAccountAthena()
+  const linked = run({ targetId: 't', linkId: dbLink.id })
+  assert.equal(step(linked, 'engineLink'), 'allow')
+  assert.equal(linked.status, 'allow')
+  assert.equal(run({ targetId: 't', databaseId: dbLink.id }).status, 'allow')
+  assert.equal(step(run({ targetId: 't', linkId: viewLink.id }), 'engineLink'), 'deny')
+  const glue = run({ type: 'GlueSparkSelect', targetId: 't', linkId: dbLink.id, mode: 'fgac', executionPrincipalId: 'p' })
+  assert.equal(step(glue, 'engineLink'), 'deny')
+})
+
+test('#7 P2-1 T44 ordinary Athena VIEW uses the same exact share evidence as the base grant', () => {
+  const { run, snapshot, view, viewLink } = crossAccountAthena()
+  const query = { targetId: viewLink.id }
+  assert.equal(step(run(query), 'source'), 'allow')
+  snapshot.shares[0].resourceId = 'v'
+  view.baseTables[0].shared = true
+  assert.equal(step(run(query), 'source'), 'deny')
+  delete snapshot.shares[0].resourceId
+  snapshot.shares[0].status = 'revoked'
+  assert.equal(step(run(query), 'source'), 'deny')
+})
+
+test('#5 P3-1 T44 changing only the Athena view link name blocks execution despite valid IAM for both names', () => {
+  const { run, glueRead, viewLink } = crossAccountAthena()
+  const query = { targetId: viewLink.id }
+  const baseline = run(query)
+  assert.equal(step(baseline, 'source'), 'allow')
+  assert.equal(step(baseline, 'engineLink'), 'allow')
+  assert.equal(baseline.status, 'allow')
+  viewLink.name = 'renamed-view'
+  glueRead(viewLink)
+  const renamed = run(query)
+  assert.equal(step(renamed, 'source'), 'allow')
+  assert.equal(step(renamed, 'engineLink'), 'deny')
+  assert.equal(renamed.status, 'deny')
+})
+
+test('#5 P2-8 T43 a second unqualified reference cannot disappear from a proposed RLS update', () => {
+  const policy = resource('policy', 'rlsPolicy', 'c')
+  const changes = { resources: [catalog, database, { ...table, registration: 'lf' }, policy] }
+  const operation = { type: 'UpdateRLSPolicy', targetId: policy.id, references: ['t'] }
+  assert.equal(scenario({ ...operation, predicate: 'EXISTS (SELECT 1 FROM d.t)' }, changes).status, 'allow')
+  const result = scenario({
+    ...operation, predicate: 'EXISTS (SELECT 1 FROM d.t JOIN unqualified b ON b.id = d.t.id)'
+  }, changes)
+  assert.equal(result.status, 'deny')
+})
+
+test('#5 P2-9 T38 named RLS attachment checks required columns and equivalent types', () => {
+  const policy = resource('policy', 'rlsPolicy', 'c', { attachmentColumns: [{ name: 'ID', type: 'int' }] })
+  const operation = { type: 'AttachRLSPolicy', targetId: policy.id, tableId: table.id, setDefault: true }
+  const check = (changes = {}, fields = {}) => scenario({ ...operation, ...fields }, {
+    principal: { ...principal, admin: 'full' }, resources: [catalog, database, { ...table, ...changes }, policy]
+  })
+  assert.equal(check().status, 'allow')
+  assert.equal(check({ columns: [{ name: 'missing', type: 'int' }] }).status, 'deny')
+  assert.equal(check({ columns: [{ name: 'id', type: 'string' }] }).status, 'deny')
+  assert.equal(check({ columns: undefined }).status, 'unknown')
+  assert.equal(check({ columns: undefined }, { tableId: undefined, expression: { dept: ['sales'] } }).status, 'allow')
+})
+
+test('#5 P2-10 and #7 P2-5 T38 root and LF-Tag permissions come from one Catalog Region', () => {
+  const western = resource('west', 'catalog', undefined, { region: 'us-west-2' })
+  const easternTag = resource('east-tag', 'lfTag', 'c', { key: 'dept', values: ['sales'] })
+  const westernTag = { ...easternTag, id: 'west-tag', parentId: western.id, region: western.region }
+  const operation = { type: 'CreateLFTagExpression', catalogId: western.id, expression: { dept: ['sales'] } }
+  const resources = [catalog, western, easternTag, westernTag]
+  assert.equal(scenario(operation, { region: null, resources }).status, 'allow')
+  assert.equal(scenario(operation, { region: null, resources: [catalog, western, easternTag] }).status, 'deny')
+  const wrongRegion = scenario(operation, { resources })
+  assert.equal(step(wrongRegion, 'rootCatalog'), 'deny')
+  assert.equal(wrongRegion.steps.find(step => step.id === 'rootCatalog').evidence[0].kind, 'inputConflict')
+})
+
+test('#5 P2-11 T24 EMR path plugin version is checked before vending or fallback', () => {
+  const location = { id: 'loc', prefix: table.location, mode: 'lf', ownerRegistered: true, fta: true,
+    roleTrust: true, encrypted: false, registrationRoleId: 'job' }
+  const resources = [catalog, database, { ...table, registration: 'lf', format: 'hive' }]
+  const operation = { type: 'EmrS3GetObject', path: table.location + '/file', executionPrincipalId: 'job',
+    lakeFormationPlugin: true, mode: 'fta', encrypted: false }
+  const check = (engineVersion, fields) => scenario({ ...operation, engineVersion, ...fields }, { resources, locations: [location] })
+  assert.equal(check('7.13.0').vending.credential, 'READ')
+  assert.equal(check('7.12.99', { fallbackToIam: true }).status, 'deny')
+  assert.equal(check('emr-7.14.0').status, 'allow')
+  assert.equal(check(undefined).status, 'unknown')
+  assert.equal(check(undefined, { evidence: { emrPluginVersion: 'allow' } }).status, 'allow')
+  assert.equal(check('7.12.0', { lakeFormationPlugin: false }).vending.status, 'notApplicable')
+})
+
+test('#5 P2-6 and #7 P2-2 T17 Athena uses the same registered location as LF metadata and file vending', () => {
+  const explicit = structuredClone(demoSnapshot)
+  const locationOnly = structuredClone(explicit)
+  const target = locationOnly.resources.find(item => item.id === demoQuery.operation.targetId)
+  const base = simulate(explicit, demoQuery).operation
+  assert.equal(step(base, 'sourceStorage'), 'allow')
+  delete target.registration
+  const association = simulate(locationOnly, demoQuery).operation
+  assert.equal(step(association, 'sourceStorage'), 'allow')
+  delete target.locationId
+  const prefix = simulate(locationOnly, demoQuery).operation
+  assert.equal(step(prefix, 'sourceStorage'), 'allow')
+  target.registration = 'unregistered'
+  const conflict = simulate(locationOnly, demoQuery).operation
+  assert.equal(step(conflict, 'sourceStorage'), 'unknown')
+})
+
+test('#6 P2-2 a long explicit S3 path does not fall back to a permissive path or supplied ARN', () => {
+  const tooLong = 's3://example/orders/' + '/'.repeat(4096)
+  assert.equal(scenario({ ...athena, sourcePath: tooLong }).status, 'unknown')
+  assert.equal(scenario({ type: 'S3GetObject', path: tooLong, objectArn: 'arn:aws:s3:::example/orders', encrypted: false }).status, 'unknown')
+  assert.equal(scenario({
+    type: 'CreateTable', targetId: 'd', proposedResource: { type: 'table', name: 'new', location: tooLong }
+  }).status, 'unknown')
+})
+
+test('#6 P2-4 LF-Tag request values cannot coerce to the vocabulary string', () => {
+  const numberTag = resource('number-tag', 'lfTag', 'c', { key: 'number', values: ['1'] })
+  const operation = { type: 'CreateLFTagExpression', catalogId: 'c', expression: { number: [1] } }
+  const changes = { resources: [catalog, numberTag] }
+  assert.equal(scenario(operation, changes).status, 'deny')
+  assert.equal(scenario({ ...operation, expression: { number: ['1'] } }, changes).status, 'allow')
+})
+
+test('#5 P2-3 T27 explicit child Catalog cannot replace the root Catalog of the Athena query', () => {
+  const snapshot = structuredClone(demoSnapshot)
+  const root = snapshot.resources.find(item => item.id === 'catalog')
+  const rootDefault = snapshot.resources.find(item => item.id === 'default')
+  const child = { ...root, id: 'child', name: 'child', parentId: root.id }
+  const childDefault = { ...rootDefault, id: 'default-child', parentId: child.id }
+  snapshot.resources.push(child, childDefault)
+  const oldGrant = snapshot.grants.find(grant => grant.id === 'g-default')
+  snapshot.grants.push({ ...oldGrant, id: 'g-child-default', selector: { type: 'named', resourceId: childDefault.id } })
+  for (const item of [child, childDefault]) {
+    snapshot.iam.push({
+      id: 'iam-' + item.id, principalId: 'analyst', action: 'glue:GetDatabase',
+      resource: resourceArn(item, snapshot.resources), status: 'allow'
+    })
+  }
+  const check = fields => simulate(snapshot, {
+    ...demoQuery, operation: { ...demoQuery.operation, ...fields }
+  }).operation
+  assert.equal(check({ defaultCatalogId: root.id }).status, 'allow')
+  snapshot.grants = snapshot.grants.filter(grant => grant.id !== 'g-default')
+  const substituted = check({ defaultCatalogId: child.id, defaultDatabaseId: childDefault.id })
+  assert.equal(step(substituted, 'source'), 'allow')
+  assert.equal(step(substituted, 'defaultDatabase'), 'deny')
+  assert.equal(substituted.steps.find(step => step.id === 'defaultDatabase').evidence[0].kind, 'inputConflict')
+  assert.equal(check({ defaultCatalogId: root.id }).status, 'deny')
 })

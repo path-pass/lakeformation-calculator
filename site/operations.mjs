@@ -1,4 +1,8 @@
-import { isOrdinaryAthenaView, validatePredicate } from './rows.mjs'
+import { isOrdinaryAthenaView, validateAttachmentColumns, validatePredicate } from './rows.mjs'
+import { coversS3Path, deletedGlueObject, locationPath, locationsCovering, registrationFor, s3Path } from './resource-facts.mjs'
+import { isTagExpression } from './lf-tag-input.mjs'
+import { MAX_MATCH_LENGTH } from './matching.mjs'
+import { evidenceId, recordIds } from './evidence.mjs'
 
 const lf = 'https://docs.aws.amazon.com/lake-formation/latest/'
 const glue = 'https://docs.aws.amazon.com/glue/latest/'
@@ -29,6 +33,7 @@ const source = {
   expression: lf + 'APIReference/API_CreateLFTagExpression.html',
   updateExpression: lf + 'dg/TBAC-updating-expressions.html',
   rls: lf + 'dg/rls-policies-managing.html',
+  rlsAttachments: lf + 'dg/rls-policies-about.html',
   rlsReferences: lf + 'dg/rls-policies-sql-support.html',
   grant: lf + 'dg/required-permissions-for-grant.html'
 }
@@ -39,10 +44,11 @@ const tableTypes = new Set(['table', 'tableLink', 'view'])
 const skip = { status: 'notApplicable', evidence: [] }
 
 function finding(id, status, message, url, records = [], rule = 'R8', kind) {
+  const ids = recordIds(records)
   return {
     status,
-    evidence: [{ id, rule, message, records: records.filter(Boolean), sources: url ? [{ url }] : [],
-      kind: kind ?? (status === 'unknown' ? 'missingEvidence' : 'rule') }]
+    evidence: [{ id: evidenceId(id, ids, rule, status, message, url, kind), rule, message, records: ids, sources: url ? [{ url }] : [],
+      kind: kind ?? (status === 'unknown' ? 'missingEvidence' : 'documented') }]
   }
 }
 
@@ -72,22 +78,7 @@ function complete(snapshot, collection, object) {
   return (typeof value === 'string' ? value : own(value, object?.id) ?? own(value, object?.catalogId) ?? own(value, object?.account) ?? own(value, 'default')) === 'complete'
 }
 
-function s3path(value, exact = false) {
-  if (typeof value !== 'string') return undefined
-  const uri = value.replace(/^s3a:\/\//, 's3://').replace(/^arn:[^:]+:s3:::/, 's3://')
-  if (!/^s3:\/\/[^/]+/.test(uri)) return undefined
-  return exact ? uri : uri.replace(/\/+$/, '')
-}
-
-function covers(prefix, path) {
-  return !!prefix && !!path && (path === prefix || path.startsWith(prefix + '/'))
-}
-
-const locationOf = object => s3path(object?.locationUri ?? object?.location ?? object?.path)
-const locationMode = (object, location) => object?.registration ?? location?.mode ?? location?.registration
 const columnsOf = object => object?.columns?.map(column => column.name)
-const isGone = object => object?.deleted === true || ['deleted', 'missing'].includes(object?.status) ||
-  ['deleted', 'missing'].includes(object?.mappingStatus) || object?.lifecycle === 'deleted'
 
 export function evaluateOperation(snapshot, principal, operation, api, query = {}) {
   if (!operation?.type) return { ...skip, steps: [] }
@@ -97,6 +88,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   for (const tag of snapshot.lfTags ?? []) {
     if (!index.has(tag.id)) index.set(tag.id, { ...index.get(tag.catalogId), ...tag, type: 'lfTag' })
   }
+  const deleted = item => deletedGlueObject(snapshot, item, index)
+  const registration = item => registrationFor(snapshot, item ?? {})
   const object = id => index.get(id)
   const identity = id => id === principal.id ? principal : snapshot.principals?.find(item => item.id === id)
   const parent = item => object(item?.parentId ?? item?.catalogId)
@@ -140,7 +133,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   }
   const iam = (action, resource, actor = principalId, scope, account, context) => {
     const arn = typeof resource === 'string' ? resource : resource && (api.arn?.(resource) ?? resource.arn)
-    if (!actor || !arn) return missing('iam:' + (scope ?? action), '未采集该 IAM 检查的身份或资源 ARN。', source.glueIam, [actor, resource?.id])
+    if (!actor || !arn || arn.length > MAX_MATCH_LENGTH) {
+      return missing('iam:' + (scope ?? action), '缺少可用于此 IAM 检查的身份或资源 ARN，或 ARN 超过长度限制。', source.glueIam, [actor, resource?.id])
+    }
     return api.iam({ principalId: actor, action, resource: arn, resourceAccount: account ?? resource?.account,
       scope, context: context ?? operation.iamContext ?? query.context?.iam })
   }
@@ -150,7 +145,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
 
   const meta = (item, actor) => {
     if (!item) return unresolved('metadata')
-    if (isGone(item)) return finding('metadata:' + item.id, 'deny', 'Glue 元数据对象已删除。', source.routes, [item.id], 'R6')
+    const gone = deleted(item)
+    if (gone) return finding('metadata:' + item.id, 'deny', 'Glue 元数据对象或其祖先已删除。', source.routes, [item.id, gone.id], 'R6')
     const entry = api.entry(item.id, actor)
     if (entry?.hybrid?.metadata === 'iam') return {
       status: 'allow', evidence: entry.hybrid.evidence ?? [], columns: columnsOf(item), parameters: item.parameters ?? {}
@@ -180,7 +176,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (!item) return unresolved(action)
     const chain = ancestry(item)
     const descendants = options.descendants ? resources.filter(candidate =>
-      !isGone(candidate) && candidate.id !== item.id && ancestry(candidate).some(ancestor => ancestor.id === item.id)) : []
+      !deleted(candidate) && candidate.id !== item.id && ancestry(candidate).some(ancestor => ancestor.id === item.id)) : []
     const applicable = [...chain, ...descendants]
     const checks = applicable.map(candidate => iam('glue:' + action, candidate, actor, options.scope))
     const catalog = chain.find(candidate => ['catalog', 'catalogLink'].includes(candidate.type))
@@ -207,13 +203,14 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   }
   const follow = link => {
     const result = object(link.targetId)
-    const missingTarget = !result || isGone(result)
+    const gone = deleted(result)
+    const missingTarget = !result || gone
     const linked = linkTypes.has(result?.type)
     return {
       target: missingTarget || linked ? undefined : result,
       decision: linked ? finding('linkTarget:' + link.id, 'deny', '资源链接最多跟随一跳。', source.routes, [link.id, result.id], 'R6') :
-        missingTarget ? finding('linkTarget:' + link.id, link.targetStatus === 'missing' || isGone(result) ? 'deny' : 'unknown',
-          '资源链接目标不存在或未解析。', source.routes, [link.id, link.targetId], 'R6') :
+        missingTarget ? finding('linkTarget:' + link.id, link.targetStatus === 'missing' || gone ? 'deny' : 'unknown',
+          '资源链接目标不存在或未解析。', source.routes, [link.id, link.targetId, gone?.id], 'R6') :
           finding('linkTarget:' + link.id, 'allow', '已解析资源链接实际目标。', source.routes, [link.id, result.id], 'R6')
     }
   }
@@ -236,29 +233,29 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     return { target: routed.target, decision: together(local, destination) }
   }
 
-  const registeredLocations = path => (snapshot.locations ?? []).filter(item => covers(s3path(item.prefix ?? item.path), path))
-    .sort((a, b) => s3path(b.prefix ?? b.path).length - s3path(a.prefix ?? a.path).length)
-  const registeredLocation = path => registeredLocations(path)[0]
+  const requestLocation = (path, scope, account = principal.account) => ({
+    id: scope?.id, catalogId: catalogOf(scope)?.id, account: scope?.account ?? account,
+    region: scope?.region ?? region, locationUri: path
+  })
   const position = (item, database) => {
-    const path = s3path(operation.path ?? operation.location ?? operation.proposedResource?.location)
-    if (!path) return operation.path || operation.location ? missing('position', '未识别 S3 位置。', source.position, [item?.id]) :
-      skip
-    const locations = registeredLocations(path)
-    const location = locations[0]
-    const mode = locationMode(undefined, location)
-    if (!location) return complete(snapshot, 'locations', item) ?
-      finding('position', 'allow', '快照中该路径未注册，无需 DATA_LOCATION_ACCESS。', source.position, [item?.id]) :
-      gate('position', '未采集该位置的完整注册状态。', source.position)
-    if (mode === 'unregistered' || mode === 'none') return finding('position', 'allow', '该路径未注册。', source.position, [location.id])
-    if (!['lf', 'hybrid'].includes(mode)) return gate('position', '未确认该位置注册模式。', source.position, undefined, [location.id])
+    const rawPath = operation.path ?? operation.location ?? operation.proposedResource?.locationUri ?? operation.proposedResource?.location
+    if (rawPath === undefined) return skip
+    const path = s3Path(rawPath)
+    if (!path) return missing('position', 'S3 位置格式无法识别或超过长度限制。', source.position, [item?.id])
+    const scope = requestLocation(path, item ?? database)
+    const { location, mode, conflict, evidence } = registration(scope)
+    if (conflict) return { status: 'unknown', evidence }
+    if (mode === 'unregistered') return { status: 'allow', evidence }
+    if (mode === 'unknown') return together({ status: 'notApplicable', evidence },
+      gate('position', '未确认该位置注册模式。', source.position, undefined, [location?.id]))
     const parentLocation = type === 'CreateTable' ? database : type.includes('Partition') ? item : undefined
-    const parentPath = locationOf(parentLocation)
-    if (covers(parentPath, path) && ['lf', 'hybrid'].includes(locationMode(parentLocation, registeredLocation(parentPath)))) {
-      return finding('position', 'allow', '新位置在适用的已注册父对象位置下。', source.position, [location.id, database?.id, item?.id])
+    if (coversS3Path(locationPath(parentLocation), path) && ['lf', 'hybrid'].includes(registration(parentLocation).mode)) {
+      return finding('position', 'allow', '新位置在适用的已注册父对象位置下。', source.position, [location?.id, database?.id, item?.id])
     }
-    return either(locations.filter(candidate => ['lf', 'hybrid'].includes(locationMode(undefined, candidate)))
+    return either(locationsCovering(snapshot, path, scope)
+      .filter(candidate => ['lf', 'hybrid'].includes(registration(candidate).mode))
       .map(candidate => api.permission(candidate.id, 'DATA_LOCATION_ACCESS', { principalId })),
-    missing('position', '未采集覆盖该位置的 DATA_LOCATION_ACCESS。', source.position, [location.id]))
+    missing('position', '未采集覆盖该位置的 DATA_LOCATION_ACCESS。', source.position, [location?.id]))
   }
 
   const listItem = (candidate, result) => ({
@@ -277,7 +274,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const shareType = operation.resourceShareType ?? 'LOCAL'
     if (!databaseList && shareType === 'FEDERATED') {
       const supplied = gate('listScope', 'SearchTables 的 FEDERATED 参数文档冲突。', apiUrl)
-      supplied.evidence[0].kind = 'documentationConflict'
+      supplied.evidence[0].kind = 'documentConflict'
       supplied.evidence[0].sources = [
         { url: apiUrl, quote: 'The allowable values are `FOREIGN` or `ALL`.', translation: '正文只列 FOREIGN 和 ALL。' },
         { url: apiUrl, quote: 'Valid Values: `FOREIGN | ALL | FEDERATED`', translation: '枚举另有 FEDERATED。' }
@@ -288,7 +285,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       return add('listScope', finding('listScope', 'deny', '不支持该 ResourceShareType 参数。', apiUrl))
     }
     const candidates = resources.filter(item => {
-      if (isGone(item) || (region && region !== item.region) ||
+      if (deleted(item) || (region && region !== item.region) ||
         (databaseList ? !['database', 'databaseLink'].includes(item.type) : !tableTypes.has(item.type))) return false
       if (operation.catalogId && item.account === principal.account && catalogOf(item)?.id !== operation.catalogId) return false
       const local = item.account === principal.account
@@ -325,6 +322,22 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       return { decision: finding('samlLink', 'deny', 'SAML 主体不支持调用资源链接。', source.region, [item?.id, database?.id], 'R6') }
     }
     if (operation.databaseId && !inputDatabase && tableOperation) return { decision: unresolved('database', operation.databaseId) }
+    if (tableOperation && operation.databaseId &&
+      (!['database', 'databaseLink'].includes(database?.type) ||
+        database.type === 'database' && item && item.id !== database.id && item.parentId !== database.id)) {
+      return { decision: finding('databaseMismatch', 'deny', '目标不属于请求指定的 Glue 数据库。', source.routes,
+        [database?.id, item?.id], 'R6', 'inputConflict') }
+    }
+    if (operation.catalogId) {
+      const requestedCatalog = object(operation.catalogId)
+      const localEntry = tableOperation ? database ?? item : item
+      const actualCatalog = ancestry(localEntry).find(candidate => ['catalog', 'catalogLink'].includes(candidate.type))
+      if (!requestedCatalog || localEntry && !actualCatalog) return { decision: unresolved('catalog', operation.catalogId) }
+      if (!['catalog', 'catalogLink'].includes(requestedCatalog.type) || actualCatalog && requestedCatalog.id !== actualCatalog.id) {
+        return { decision: finding('catalogMismatch', 'deny', '目标不属于请求指定的 Glue Catalog。', source.routes,
+          [requestedCatalog.id, actualCatalog?.id, localEntry?.id], 'R6', 'inputConflict') }
+      }
+    }
     if (tableOperation && database?.type === 'databaseLink') {
       if (creatingTableLink || (!deleting && !reading && item?.type === 'tableLink')) {
         return { decision: finding('doubleLink', 'deny', '该 Glue 操作不支持此链接组合。', source.routes, [database.id, item?.id], 'R6') }
@@ -337,7 +350,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       viaDatabaseLink = true
       if (!item || item.id === link.id || item.parentId === link.id) {
         const name = operation.name ?? item?.name
-        item = resources.find(candidate => candidate.parentId === database.id && candidate.name === name && !isGone(candidate))
+        item = resources.find(candidate => candidate.parentId === database.id && candidate.name === name && !deleted(candidate))
       } else if (item.id !== database.id && item.parentId !== database.id) {
         return { decision: together(...checks,
           finding('linkDatabaseMismatch', 'deny', '所请求对象不在链接目标库内。', source.routes, [link.id, item.id], 'R6')) }
@@ -352,7 +365,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (type === 'GetTables' || type === 'GetUserDefinedFunctions') {
       if (!database) return { decision: together(...checks, unresolved(type, operation.databaseId ?? id)) }
       const udfs = type === 'GetUserDefinedFunctions'
-      const candidates = resources.filter(candidate => !isGone(candidate) && candidate.parentId === database.id &&
+      const candidates = resources.filter(candidate => !deleted(candidate) && candidate.parentId === database.id &&
         (udfs ? candidate.type === 'udf' : tableTypes.has(candidate.type)) &&
         (database.account === principal.account || candidate.type !== 'tableLink'))
       const items = candidates.map(candidate => listItem(candidate, !viaDatabaseLink && candidate.type === 'tableLink' ?
@@ -379,6 +392,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (creating && !partition) {
       const container = type === 'CreateDatabase' ? object(operation.catalogId) ?? item : database ?? parent(item)
       if (!container) return { decision: together(...checks, unresolved(type, operation.catalogId ?? id)) }
+      const gone = deleted(container)
+      if (gone) return { decision: together(...checks, finding('deletedContainer', 'deny', '创建目标或其祖先已删除。',
+        source.routes, [container.id, gone.id], 'R6')) }
       if (type === 'CreateTable' && datashare(container)) checks.push(finding('datashareCreateTable', 'deny',
         'Redshift datashare 联邦库不允许新建 Glue 表。', source.redshift, [container.id], 'R6'))
       const requested = operation.proposedResource
@@ -397,7 +413,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     }
 
     if (!item) return { decision: together(...checks, unresolved(type, id)) }
-    if (isGone(item)) return { decision: together(...checks, finding('deletedTarget', 'deny', '对象已删除。', source.routes, [item.id], 'R6')) }
+    const gone = deleted(item)
+    if (gone) return { decision: together(...checks, finding('deletedTarget', 'deny', '对象或其祖先已删除。', source.routes, [item.id, gone.id], 'R6')) }
     if (reading) return { target: item, decision: together(...checks, metadata(item, type)) }
     const drop = deleting && !partition
     const action = drop ? 'DROP' : 'ALTER'
@@ -418,26 +435,31 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       encrypted === false ? skip :
         gate(scope + ':kms', '未采集此 S3 请求使用的密钥或无 KMS 加密的事实。', source.lakeRole)
   )
-  const readWithCaller = (actor = principalId) => storageIam({
-    path: s3path(operation.path, true), arn: operation.objectArn, actor, account: operation.bucketAccount,
-    encrypted: operation.encrypted, keyArn: operation.keyArn, keyAccount: operation.keyAccount, scope: 'callerStorage',
-    action: type === 'S3PutObject' || operation.access === 'WRITE' ? 's3:PutObject' : 's3:GetObject'
-  })
-  const tableRegistration = table => (snapshot.locations ?? []).find(item => table.locationId && item.id === table.locationId) ??
-    registeredLocation(locationOf(table))
-
+  const readWithCaller = (actor = principalId) => {
+    const path = s3Path(operation.path, { exact: true })
+    if (operation.path !== undefined && !path) return missing('callerStorage', 'S3 对象路径格式无法识别或超过长度限制。', source.lakeStorage)
+    return storageIam({
+      path, arn: operation.objectArn, actor, account: operation.bucketAccount,
+      encrypted: operation.encrypted, keyArn: operation.keyArn, keyAccount: operation.keyAccount, scope: 'callerStorage',
+      action: type === 'S3PutObject' || operation.access === 'WRITE' ? 's3:PutObject' : 's3:GetObject'
+    })
+  }
   const registeredRead = (item, location, actor, scope, path, action = 's3:GetObject') => storageIam({
     path, arn: operation.sourceObjectArn, actor, account: location?.bucketAccount ?? item.bucketAccount,
     encrypted: location?.encrypted ?? item.storageEncrypted, keyArn: location?.keyArn ?? item.storageKeyArn,
     keyAccount: location?.keyAccount, scope, action
   })
 
-  const engineLink = (item, actor, link, { sameName = false, explicit = false } = {}) => {
+  const engineLink = (item, actor, link, { sameName = false, explicit = false, databaseLinks = false } = {}) => {
     const caller = identity(actor)
     if (!caller || !item) return unresolved('engineLink')
-    const eligible = candidate => !isGone(candidate) && candidate.account === caller.account &&
-      (!region || candidate.region === region) && candidate.type === 'tableLink' && candidate.targetId === item.id &&
-      (!sameName || candidate.name === item.name)
+    const eligible = candidate => {
+      if (!candidate || deleted(candidate) || candidate.account !== caller.account || region && candidate.region !== region) return false
+      if (candidate.type === 'tableLink') return candidate.targetId === item.id && (!sameName || candidate.name === item.name)
+      const database = parent(item)
+      return databaseLinks && candidate.type === 'databaseLink' && database?.type === 'database' &&
+        candidate.targetId === database.id && !deleted(database)
+    }
     const candidates = explicit ? (eligible(link) ? [link] : []) :
       resources.filter(eligible)
     if (!candidates.length) {
@@ -476,16 +498,11 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       finding('column:' + item.id + ':' + name, columnsOf(item) ? 'deny' : 'unknown',
         '查询引用的列缺少已确认的 SELECT。', source.metadata, [item.id], 'R4')))
   }
-  const shareEvidence = (item, reference) => {
-    if (reference.shared !== undefined) return gate('viewShare:' + item.id, '底表必须参与当前跨账号共享。', source.athenaSharing, reference.shared, [item.id])
-    const applicable = (snapshot.shares ?? []).filter(share =>
-      (share.consumerAccount ?? share.recipientAccount) === principal.account &&
-      (share.resourceId === item.id || share.resourceIds?.includes(item.id)))
-    const known = applicable.some(share => ['accepted', 'active', 'available'].includes(share.status) || share.available === true)
-    const denied = applicable.length > 0 && applicable.every(share => ['pending', 'revoked', 'rejected'].includes(share.status) || share.available === false)
-    return gate('viewShare:' + item.id, '底表必须参与当前跨账号共享。', source.athenaSharing,
-      known ? true : denied || !applicable.length && complete(snapshot, 'shares', item) ? false : undefined,
-      [item.id, ...applicable.map(share => share.id)])
+  const shareEvidence = (item, actor) => {
+    const share = api.entry(item.id, actor)?.share
+    const decision = finding('viewShare:' + item.id, share?.status ?? 'unknown',
+      '普通跨账号 Athena 视图要求底表参与当前共享。', source.athenaSharing, [item.id], 'R6')
+    return { ...decision, evidence: [...decision.evidence, ...(share?.evidence ?? [])] }
   }
 
   const viewSources = (view, actor) => {
@@ -511,7 +528,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       }
       bases.push({ item: base, actor: baseActor, ignoreDcf: ordinary })
       if (foreign) checks.push(
-        shareEvidence(base, reference),
+        shareEvidence(base, baseActor),
         engineLink(base, baseActor, object(reference.linkId), { sameName: true, explicit: reference.linkId !== undefined })
       )
       checks.push(metadata(base, 'GetTable', baseActor),
@@ -522,7 +539,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   }
 
   const dataAvailability = item => {
-    if (isGone(item)) return finding('sourceLifecycle:' + item.id, 'deny', 'Glue 对象已删除。', source.routes, [item.id], 'R6')
+    const gone = deleted(item)
+    if (gone) return finding('sourceLifecycle:' + item.id, 'deny', 'Glue 对象或其祖先已删除。', source.routes, [item.id, gone.id], 'R6')
     if (!datashare(item)) return skip
     const chain = ancestry(item).filter(candidate => ['table', 'database'].includes(candidate.type))
     const vanished = chain.find(candidate => ['deleted', 'missing'].includes(candidate.sourceStatus) || candidate.sourceExists === false)
@@ -533,10 +551,15 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
 
   const sourceStorage = (item, actor, iamActor, ignoreDcf = false) => {
     const entry = api.entry(item.id, actor)
-    const location = tableRegistration(item)
-    const path = s3path(operation.sourcePath) ?? locationOf(item)
-    const storagePath = entry?.hybrid?.storage ??
-      ({ lf: 'lf', unregistered: 'iam', none: 'iam' })[locationMode(item, location)]
+    const registrationInfo = registration(item)
+    const { mode, location, conflict, evidence } = registrationInfo
+    const sourcePath = s3Path(operation.sourcePath, { exact: true })
+    if (operation.sourcePath !== undefined && !sourcePath) return {
+      storage: missing('sourceStorage:' + item.id, 'S3 源对象路径格式无法识别或超过长度限制。', source.lakeStorage, [item.id])
+    }
+    const path = sourcePath ?? registrationInfo.path
+    if (conflict) return { storage: { status: 'unknown', evidence } }
+    const storagePath = entry?.hybrid?.storage ?? ({ lf: 'lf', unregistered: 'iam' })[mode]
     if (storagePath === 'iam') {
       const direct = registeredRead(item, undefined, iamActor, 'sourceStorage', path)
       const constrained = entry?.select?.some(clause => clause.status === 'allow' && (clause.partial || clause.predicates?.length)) ||
@@ -550,7 +573,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     }
     const getDataAccess = iam('lakeformation:GetDataAccess', '*', iamActor, 'getDataAccess')
     if (storagePath !== 'lf') return {
-      storage: gate('sourceStorage:' + item.id, '未确认源数据实际使用注册角色或执行身份。', source.lakeStorage, undefined, [item.id])
+      storage: together({ ...skip, evidence },
+        gate('sourceStorage:' + item.id, '未确认源数据实际使用注册角色或执行身份。', source.lakeStorage, undefined, [item.id]))
     }
     const rls = api.rows(item.id, actor)?.rls
     const schema = columnsOf(item)
@@ -585,7 +609,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const iamActor = isAthena ? principalId : operation.executionPrincipalId ?? null
     let actor = isAthena && ['iamPropagation', 'identityCenter'].includes(mode) ? operation.propagationPrincipalId : iamActor
     if (!identity(actor)) actor = null
-    let link = object(operation.linkId)
+    const requestedDatabase = object(operation.databaseId)
+    let link = object(operation.linkId) ?? (operation.linkId === undefined && requestedDatabase?.type === 'databaseLink' ? requestedDatabase : undefined)
     let item = target
     if (item?.type === 'tableLink') {
       link = item
@@ -597,12 +622,14 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const foreign = item && identity(actor)?.account && item.account !== identity(actor).account
     const ordinaryView = item?.type === 'view' && isOrdinaryAthenaView(item)
     const needsSameName = ordinaryView || isGlue && operation.mode === 'fgac'
-    const explicitLink = operation.linkId !== undefined || target?.type === 'tableLink'
+    const explicitLink = operation.linkId !== undefined || target?.type === 'tableLink' || requestedDatabase?.type === 'databaseLink'
     const directExternalCatalog = isAthena && operation.externalCatalogArn && !ordinaryView
     if (actor && item && explicitLink && !link) {
       add('engineLink', unresolved('engineLink', operation.linkId))
     } else if (actor && item && (link || foreign && (isAthena && !directExternalCatalog || isGlue && needsSameName))) {
-      add('engineLink', engineLink(item, actor, link, { sameName: needsSameName, explicit: explicitLink }))
+      add('engineLink', engineLink(item, actor, link, {
+        sameName: needsSameName, explicit: explicitLink, databaseLinks: isAthena && item.type === 'table'
+      }))
     }
     const referenced = item?.type === 'view' && actor ? viewSources(item, actor) : { decision: skip, bases: [] }
     if (item && actor) {
@@ -637,10 +664,45 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (getDataAccess.length) add('getDataAccess', together(...getDataAccess))
     if (planning.some(check => check.status !== 'notApplicable')) add('queryPlanning', together(...planning))
     if (checks.length) add('sourceStorage', together(...checks.map(check => check.storage)))
-    if (isAthena) evaluateAthenaRequest(mode, actor, item, checks)
+    if (isAthena) evaluateAthenaRequest(mode, actor, item, checks, link)
   }
 
-  const evaluateAthenaRequest = (mode, actor, item, checks) => {
+  const athenaDefaultDatabase = (actor, item, link) => {
+    const workgroupRegion = typeof operation.workgroupArn === 'string' && operation.workgroupArn.startsWith('arn:') ?
+      operation.workgroupArn.split(':')[3] : undefined
+    const requestRegion = region ?? workgroupRegion ?? link?.region ?? (item.account === principal.account ? item.region : undefined)
+    const localEntry = link ?? (item.account === principal.account ? item : undefined)
+    const requestCatalog = catalogOf(localEntry) ?? rootCatalog({ account: principal.account, region: requestRegion })
+    const specifiedCatalog = object(operation.defaultCatalogId)
+    if (operation.defaultCatalogId !== undefined && !specifiedCatalog) {
+      return unresolved('defaultDatabaseCatalog', operation.defaultCatalogId)
+    }
+    if (specifiedCatalog && requestCatalog && specifiedCatalog.id !== requestCatalog.id) {
+      return finding('defaultDatabaseScope', 'deny', '指定的默认 Catalog 与 Athena 查询实际使用的 Catalog 不一致。',
+        source.athenaLimits, [requestCatalog.id, specifiedCatalog.id], 'R8', 'inputConflict')
+    }
+    const expectedCatalog = requestCatalog ?? specifiedCatalog
+    if (expectedCatalog && (expectedCatalog.type !== 'catalog' || expectedCatalog.account !== principal.account ||
+      requestRegion && expectedCatalog.region !== requestRegion)) {
+      return finding('defaultDatabaseScope', 'deny', '指定的默认 Catalog 不属于该 Athena 请求的账号和区域。',
+        source.athenaLimits, [expectedCatalog.id], 'R8', 'inputConflict')
+    }
+    const inScope = candidate => candidate?.type === 'database' && candidate.name === 'default' &&
+      candidate.account === principal.account && (!requestRegion || candidate.region === requestRegion) &&
+      (!expectedCatalog || catalogOf(candidate)?.id === expectedCatalog.id)
+    const selected = object(operation.defaultDatabaseId)
+    if (selected && !inScope(selected)) {
+      return finding('defaultDatabaseScope', 'deny', '指定的数据库不是该 Athena 请求账号、区域和 Catalog 中的 default 库。',
+        source.athenaLimits, [selected.id, expectedCatalog?.id], 'R8', 'inputConflict')
+    }
+    if (!expectedCatalog || !actor) return unresolved('defaultDatabase', operation.defaultDatabaseId)
+    const candidates = operation.defaultDatabaseId ? (selected ? [selected] : []) : resources.filter(inScope)
+    if (candidates.length !== 1) return unresolved('defaultDatabase', operation.defaultDatabaseId)
+    const actual = candidates[0]
+    return together(permission(actual, 'DESCRIBE', actor), metadata(actual, 'GetDatabase', actor))
+  }
+
+  const evaluateAthenaRequest = (mode, actor, item, checks, link) => {
     if (['iam', 'iamPropagation'].includes(mode)) {
       add('startQuery', iam('athena:StartQueryExecution', operation.workgroupArn, principalId, 'startQuery', operation.workgroupAccount))
       if (mode === 'iamPropagation') add('identityPropagation', gate('identityPropagation', '检查 IAM 工作组的身份传播映射。',
@@ -659,19 +721,14 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (operation.externalCatalogArn) add('externalCatalog',
       iam('athena:GetDataCatalog', operation.externalCatalogArn, principalId, 'externalCatalog', operation.externalCatalogAccount))
     if (item && (checks.some(check => check.getDataAccess) || operation.defaultDatabaseId || operation.defaultDatabaseRequired === true)) {
-      const defaultDatabase = operation.defaultDatabaseId ? object(operation.defaultDatabaseId) : resources.find(candidate => candidate.type === 'database' &&
-        candidate.name === 'default' && candidate.account === principal.account && (!region || candidate.region === region) &&
-        (!operation.defaultCatalogId || catalogOf(candidate)?.id === operation.defaultCatalogId))
-      add('defaultDatabase', actor && defaultDatabase ?
-        together(permission(defaultDatabase, 'DESCRIBE', actor), metadata(defaultDatabase, 'GetDatabase', actor)) :
-        gate('defaultDatabase', '未采集查询使用的 default 库及其 LF DESCRIBE。', source.athenaLimits, undefined, [operation.defaultDatabaseId]))
+      add('defaultDatabase', athenaDefaultDatabase(actor, item, link))
     }
     if (mode === 'identityCenter') {
       add('resultAccessGrants', gate('resultAccessGrants', '检查 IAM Identity Center 模式的结果位置和适用 S3 Access Grants。',
         source.identityCenter))
     } else if (operation.resultMode === 's3') {
-      const path = s3path(operation.resultPath ?? operation.resultArn)
-      const location = registeredLocation(path)
+      const path = s3Path(operation.resultPath ?? operation.resultArn)
+      const resultRegistration = registration(requestLocation(path, undefined, operation.resultBucketAccount))
       const resultIam = storageIam({
         path, arn: operation.resultArn, actor: operation.resultPrincipalId ?? principalId,
         account: operation.resultBucketAccount, encrypted: operation.resultEncrypted, keyArn: operation.resultKeyArn,
@@ -680,9 +737,12 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       const bucketArn = operation.resultBucketArn ?? (path && s3arn(path).split('/')[0])
       add('resultStorage', together(resultIam,
         iam('s3:GetBucketLocation', bucketArn, operation.resultPrincipalId ?? principalId, 'resultStorage', operation.resultBucketAccount),
-        gate('resultLocation', 'Athena S3 结果位置不能注册到 Lake Formation。', source.athenaLimits,
-          location ? ['unregistered', 'none'].includes(locationMode(undefined, location)) : path && complete(snapshot, 'locations', item) ? true : undefined,
-          [location?.id])
+        operation.resultPath !== undefined && !path ?
+          missing('resultLocation', 'S3 结果路径格式无法识别或超过长度限制。', source.athenaLimits) :
+          resultRegistration.conflict ? { status: 'unknown', evidence: resultRegistration.evidence } :
+          gate('resultLocation', 'Athena S3 结果位置不能注册到 Lake Formation。', source.athenaLimits,
+            resultRegistration.mode === 'unknown' ? undefined : resultRegistration.mode === 'unregistered',
+            [resultRegistration.location?.id])
       ))
     } else {
       add('resultConfiguration', gate('resultConfiguration', operation.resultMode === 'managed' ?
@@ -734,25 +794,25 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       const result = together(...checks)
       return { ...result, steps: checks, targetId: table?.id, ...(result.status === 'allow' ? { credential } : {}) }
     }
-    const path = s3path(operation.path)
+    const path = s3Path(operation.path)
     if (!path) {
       check('filePath', unresolved('filePath'))
       return finish()
     }
-    const tables = resources.filter(item => item.type === 'table' && !isGone(item) && covers(locationOf(item), path) &&
+    const tables = resources.filter(item => item.type === 'table' && !deleted(item) && coversS3Path(locationPath(item), path) &&
       (!region || item.region === region || item.id === target?.id || item.id === target?.targetId))
-      .sort((a, b) => locationOf(b).length - locationOf(a).length)
+      .sort((a, b) => locationPath(b).length - locationPath(a).length)
     const table = tables[0]
     if (!table) {
-      const knownForeignRegion = resources.some(item => item.type === 'table' && !isGone(item) &&
-        covers(locationOf(item), path) && region && item.region !== region)
+      const knownForeignRegion = resources.some(item => item.type === 'table' && !deleted(item) &&
+        coversS3Path(locationPath(item), path) && region && item.region !== region)
       check('filePath', finding('filePath', knownForeignRegion || complete(snapshot, 'resources', principal) ? 'deny' : 'unknown',
         knownForeignRegion ? '不支持跨区文件发证。' : '未找到与该路径匹配的注册表主位置。', source.fileCredentials, [id]))
       return finish()
     }
-    if (tables[1] && locationOf(tables[1]) === locationOf(table)) {
+    if (tables[1] && locationPath(tables[1]) === locationPath(table)) {
       check('filePath', finding('filePath', 'deny', '同一个 S3 主位置对应多张表，无法发证。', source.fileCredentials,
-        tables.filter(item => locationOf(item) === locationOf(table)).map(item => item.id), 'R8', 'inputConflict'))
+        tables.filter(item => locationPath(item) === locationPath(table)).map(item => item.id), 'R8', 'inputConflict'))
       return finish()
     }
     check('filePath', finding('filePath', 'allow', '使用最接近文件路径的表主位置。', source.fileCredentials, [table.id]))
@@ -764,13 +824,14 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
         { explicit: target?.type === 'tableLink' || operation.linkId !== undefined }))
     }
     check('fileRegion', gate('fileRegion', '检查文件发证请求和表位于同一区域。', source.fileCredentials, region ? region === table.region : undefined, [table.id]))
-    const location = tableRegistration(table)
-    const registration = locationMode(table, location)
-    const enabled = registration === 'lf' ? true :
-      registration === 'hybrid' ? api.entry(table.id, actor)?.hybrid?.storage === 'lf' ? true :
+    const registrationInfo = registration(table)
+    const { location, mode, conflict, evidence } = registrationInfo
+    const enabled = mode === 'lf' ? true :
+      mode === 'hybrid' ? api.entry(table.id, actor)?.hybrid?.storage === 'lf' ? true :
         api.entry(table.id, actor)?.hybrid?.storage === 'iam' ? false : undefined :
-        ['unregistered', 'none'].includes(registration) || !location && complete(snapshot, 'locations', table) ? false : undefined
-    check('fileRegistration', gate('fileRegistration', '检查表主位置的 Lake Formation 注册状态。', source.fileCredentials, enabled, [table.id, location?.id]))
+        mode === 'unregistered' ? false : undefined
+    check('fileRegistration', conflict ? { status: 'unknown', evidence } : together({ ...skip, evidence },
+      gate('fileRegistration', '检查表主位置的 Lake Formation 注册状态。', source.fileCredentials, enabled, [table.id, location?.id])))
     check('ownerRegistration', gate('ownerRegistration', 'S3 路径必须明确按 bucket 所有者账号注册。', source.fileCredentials,
       location?.ownerRegistered, [table.id, location?.id]))
     check('fta', gate('fta', '检查 Application Integration Full Table Access。', source.fileCredentials, operation.fta ?? location?.fta, [table.id]))
@@ -783,7 +844,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     check('filePermission', range.decision)
     const registrationActor = location?.registrationRoleId ?? location?.roleId ?? table.registrationRoleId
     check('registrationStorage', together(
-      registeredRead(table, location, registrationActor ?? null, 'registrationStorage', path, operation.access === 'WRITE' ? 's3:PutObject' : 's3:GetObject'),
+      registeredRead(table, location, registrationActor ?? null, 'registrationStorage', s3Path(operation.path, { exact: true }),
+        operation.access === 'WRITE' ? 's3:PutObject' : 's3:GetObject'),
       gate('registrationRoleTrust:' + table.id, '检查注册角色的 Lake Formation 信任路径。', source.lakeRole,
         location?.roleTrust ?? table.registrationRoleTrust, [table.id, location?.id, registrationActor])
     ))
@@ -808,6 +870,17 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       }
       return
     }
+    const version = /^(?:emr-(?:spark-)?)?(\d+)\.(\d+)\.\d+$/.exec(String(operation.engineVersion ?? ''))
+    const supported = version ? Number(version[1]) > 7 || Number(version[1]) === 7 && Number(version[2]) >= 13 : undefined
+    const versionCheck = supported === false ?
+      finding('emrPluginVersion', 'deny', 'EMR 的 LF 文件路径插件要求版本 7.13.0 或更高。', source.fileEmr) :
+      gate('emrPluginVersion', '检查 EMR 版本是否支持 LF 文件路径插件。', source.fileEmr, supported)
+    add('emrPluginVersion', versionCheck)
+    if (versionCheck.status !== 'allow') {
+      details.vending = { ...versionCheck, steps: [] }
+      add('finalAccess', versionCheck)
+      return
+    }
     details.vending = fileVending(actor)
     const vending = details.vending
     if (vending.status !== 'deny' || !fallbackEnabled) {
@@ -826,26 +899,25 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     if (item?.parentId || item?.catalogId) return undefined
     const candidates = resources.filter(candidate => candidate.type === 'catalog' && !candidate.parentId &&
       (!candidate.catalogId || candidate.catalogId === candidate.id) && candidate.account === (item?.account ?? principal.account) &&
-      (!(item?.region ?? region) || candidate.region === (item?.region ?? region)) && !isGone(candidate))
+      (!(item?.region ?? region) || candidate.region === (item?.region ?? region)) && !deleted(candidate))
     return candidates.length === 1 ? candidates[0] : undefined
   }
   const lfIam = action => iam('lakeformation:' + action, '*')
   const tagChecks = (expression, action, owner) => {
-    if (!expression || !Object.keys(expression).length) {
+    if (!owner?.account || !owner.region) return unresolved('tagCatalog', owner?.id)
+    if (expression === undefined) {
       return missing('tagValues', '未采集完整的 LF-Tag 表达式正文。', source.expression, [owner?.id])
     }
+    if (!isTagExpression(expression)) return finding('tagValues', 'deny', 'LF-Tag 表达式需要非空的键和值字符串列表。',
+      source.expression, [owner.id], 'R9', 'invalidInput')
     const checks = []
     for (const [key, values] of Object.entries(expression)) {
-      if (!Array.isArray(values) || !values.length) {
-        checks.push(finding('tag:' + key, 'deny', '每个 LF-Tag 键至少需要一个有效值。', source.expression, [owner?.id], 'R9'))
-        continue
-      }
-      const candidates = [...index.values()].filter(item => item.type === 'lfTag' && item.account === (owner?.account ?? principal.account) &&
-        (!region || item.region === region) && String(item.key ?? item.name).toLowerCase() === key.toLowerCase())
+      const candidates = [...index.values()].filter(item => item.type === 'lfTag' && item.account === owner.account &&
+        item.region === owner.region && String(item.key ?? item.name).toLowerCase() === key.toLowerCase())
       for (const value of values) {
         const matches = candidates.filter(tag => {
           const vocabulary = tag.values ?? tag.tagValues
-          return !vocabulary || vocabulary.some(item => String(item).toLowerCase() === String(value).toLowerCase())
+          return !vocabulary || vocabulary.some(item => typeof item === 'string' && item.toLowerCase() === value.toLowerCase())
         })
         const scopeId = 'tag:' + key + ':' + value
         if (!matches.length) {
@@ -858,7 +930,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
           const paths = entry?.paths?.filter(path => path.action === action)
           const scoped = paths?.some(path => Array.isArray(path.grant?.tagValues))
           const available = paths?.filter(path => !path.grant?.tagValues || path.grant.tagValues.some(candidate =>
-            candidate === '*' || String(candidate).toLowerCase() === String(value).toLowerCase()))
+            candidate === '*' || typeof candidate === 'string' && candidate.toLowerCase() === value.toLowerCase()))
           const fallback = entry?.missing ?? missing(scopeId, '未采集此键值的 LF 权限。', source.expression, [tag.id])
           const grant = scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action)
           const resolved = own(operation.evidence, scopeId)
@@ -871,9 +943,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   }
 
   const resolvedManagementObject = (collection, type) => {
-    if (target) return target
     const record = snapshot[collection]?.find(candidate => candidate.id === id)
-    return record && { ...record, type }
+    return record ? { ...record, ...target, type } : target
   }
   const expressionManagement = () => {
     const expression = resolvedManagementObject('expressions', 'lfTagExpression')
@@ -881,6 +952,15 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const root = operation.catalogId && !specifiedCatalog ? undefined : rootCatalog(specifiedCatalog ?? expression)
     const creating = type === 'CreateLFTagExpression'
     const updating = type === 'UpdateLFTagExpression'
+    if ((creating || updating) && root && (root.account !== principal.account ||
+      [query.region, operation.region].some(value => value && value !== root.region) ||
+      specifiedCatalog && !['catalog', 'catalogLink'].includes(specifiedCatalog.type) ||
+      updating && expression && catalogOf(expression) && rootOf(expression)?.id !== root.id)) {
+      add('rootCatalog', finding('expressionCatalogScope', 'deny', 'LF-Tag 表达式请求的根 Catalog、账号或区域不一致。',
+        source.expression, [root.id, specifiedCatalog?.id, expression?.id], 'R9', 'inputConflict'))
+      add('managementIam', lfIam(type))
+      return
+    }
     const action = { UpdateLFTagExpression: 'ALTER', DeleteLFTagExpression: 'DROP', GetLFTagExpression: 'DESCRIBE', ListLFTagExpressions: 'DESCRIBE' }[type]
     if (creating) {
       add('rootCatalog', together(permission(root, 'CREATE_LF_TAG_EXPRESSION'), finding('rootCatalog', root ? 'allow' : 'unknown',
@@ -912,6 +992,11 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       add('attachmentTarget', adminAttachment ? adminPolicy : table ? permission(table, 'ALL', principalId, true) :
         operation.expression ? tagChecks(operation.expression, 'MANAGE_TAG_POLICY', catalog) :
           unresolved('attachmentTarget', operation.tableId))
+      if (type === 'AttachRLSPolicy' && table && policy) {
+        const schema = validateAttachmentColumns(policy, table)
+        add('attachmentSchema', finding('attachmentSchema', schema.status, schema.message ?? '策略声明的列与目标表 schema 匹配。',
+          source.rlsAttachments, [policy.id, table.id], 'R9'))
+      }
       return
     }
     if (!creating && !updating) return
@@ -928,27 +1013,24 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const tablesUnconfirmed = () => add('referenceTables',
       missing('referenceTables', '无法确认策略最终正文的引用表与所提供的 ID 一一对应。', source.rlsReferences, [policy?.id, ...referenceIds]))
     if (references !== undefined && !Array.isArray(references) || !predicate && !referenceIds.length) return tablesUnconfirmed()
-    if (predicate && (syntax.hasSubquery || syntax.status !== 'allow' && /\bSELECT\b/i.test(predicate))) {
-      const names = syntax.dependencies.filter(name => !/^context\.(iam|aws)\./.test(name))
-      const resolved = names.map(name => {
-        const qualified = name.toLowerCase()
+    if (syntax && syntax.status !== 'allow') add('policyPredicate', syntax)
+    if (syntax?.hasSubquery && syntax.status === 'allow') {
+      const resolved = syntax.referenceTables.map(parts => {
+        const [account, databaseName, tableName] = parts.length === 2 ? [principal.account, ...parts] : parts
+        if (account !== principal.account || !databaseName || !tableName) return undefined
         const matches = resources.filter(table => {
           const database = parent(table)
           if (!catalog || catalogOf(table)?.id !== catalog.id || !['database', 'databaseLink'].includes(database?.type) ||
-            table.account !== principal.account || !tableTypes.has(table.type) || isGone(table)) return false
-          const name = `${database.name}.${table.name}`.toLowerCase()
-          return qualified === name || qualified === `${principal.account}.${name}`
+            table.account !== principal.account || !tableTypes.has(table.type) || deleted(table)) return false
+          return databaseName.toLowerCase() === database.name.toLowerCase() && tableName.toLowerCase() === table.name.toLowerCase()
         })
         return matches.length === 1 ? matches[0].id : undefined
       })
       const expected = new Set(resolved)
       const supplied = new Set(referenceIds)
-      if (!syntax.hasSubquery || syntax.status !== 'allow' || !names.length ||
+      if (!syntax.referencesResolved || !resolved.length ||
         !referenceIds.length || expected.has(undefined) || expected.size !== supplied.size ||
         [...expected].some(tableId => !supplied.has(tableId))) return tablesUnconfirmed()
-    }
-    if (predicate && syntax.status !== 'allow') {
-      add('policyPredicate', syntax)
     }
     for (const referenceId of referenceIds) {
       const table = object(referenceId)
@@ -957,9 +1039,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
         continue
       }
       const refCatalog = catalogOf(table)
-      const registered = locationMode(table, tableRegistration(table))
-      const suitable = table.type !== 'table' || isGone(table) || table.account !== principal.account ||
-        catalog && refCatalog && catalog.id !== refCatalog.id || ['unregistered', 'none'].includes(registered) ? false :
+      const registered = registration(table).mode
+      const suitable = table.type !== 'table' || deleted(table) || table.account !== principal.account ||
+        catalog && refCatalog && catalog.id !== refCatalog.id || registered === 'unregistered' ? false :
         !catalog || !refCatalog || !['lf', 'hybrid'].includes(registered) ? undefined : true
       add('referenceTable:' + table.id, together(
         gate('referenceTable:' + table.id, 'RLS 引用表须为同一 Catalog 下已注册的基表。', source.rlsReferences, suitable, [policy?.id, table.id]),
