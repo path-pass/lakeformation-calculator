@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ActionIcon, Badge, Button, Drawer, Group, MultiSelect, NavLink, Radio, SegmentedControl, Select, Stack, Table, Text, Textarea, TextInput } from '@mantine/core';
 import { useI18n } from '../i18n.jsx';
-import { applyGroup, issuesOf } from '../work.js';
+import { issuesOf } from '../work.js';
 import { uniqueId, formEditable } from '../model/grant-form.js';
+import { blankRow, cellText, editRows, samplesFromEdits } from '../model/samples.js';
 import { GrantDrawer } from './GrantDrawer.jsx';
 import { Issues, principalLabel, resourceLabel, Term, useScrollLock } from './common.jsx';
 import { QuestionText } from './AnswerPage.jsx';
@@ -28,31 +29,31 @@ function countOf(section, snapshot) {
   return section.keys.reduce((sum, key) => sum + (Array.isArray(snapshot[key]) ? snapshot[key].length : 0), 0);
 }
 
-export function ScenarioPage({ scenario, question, section, setSection, onChange, onBack }) {
+export function ScenarioPage({ scenario, question, section, setSection, writeGroup, writing, onBack }) {
   const { t } = useI18n();
   const { snapshot } = scenario;
   const active = sections.find(item => item.id === section) ?? sections[0];
   const [view, setView] = useState('form');
   const [drawer, setDrawer] = useState(false);
   const [issues, setIssues] = useState(undefined);
-  const [busy, setBusy] = useState(false);
   useEffect(() => { setView(active.form ? 'form' : 'json'); setIssues(undefined); }, [active.id, active.form]);
+  const busy = writing;
 
-  /** Every change goes through the worker, which validates the whole scenario before it is accepted. */
+  /**
+   * Every change goes through the worker, which validates the whole scenario before it is accepted.
+   * `patch` receives the scenario the change starts from; the App drops the reply if the scenario changed meanwhile.
+   */
   const commit = async (keys, patch) => {
-    setBusy(true);
     try {
-      onChange(await applyGroup(snapshot, keys, patch));
+      const applied = await writeGroup(keys, patch);
       setIssues(undefined);
-      return true;
+      return !!applied;
     } catch (error) {
       setIssues(issuesOf(error));
       return false;
-    } finally {
-      setBusy(false);
     }
   };
-  const remove = (collection, id) => commit([collection], { [collection]: snapshot[collection].filter(item => item.id !== id) });
+  const remove = (collection, id) => commit([collection], current => ({ [collection]: (current[collection] ?? []).filter(item => item.id !== id) }));
   const navLabel = item => <Group justify="space-between" wrap="nowrap" gap="xs"><span>{t('app.section.' + item.id)}</span><span className="nav-count">{countOf(item, snapshot)}</span></Group>;
 
   return (
@@ -86,10 +87,10 @@ export function ScenarioPage({ scenario, question, section, setSection, onChange
           </Group>
           {issues && <Issues issues={issues} onClose={() => setIssues(undefined)} />}
           {view === 'json' || !active.form
-            ? <JsonGroup snapshot={snapshot} keys={active.keys} onApply={patch => commit(active.keys, patch)} busy={busy} />
+            ? <JsonGroup snapshot={snapshot} keys={active.keys} onApply={patch => commit(active.keys, () => patch)} busy={busy} />
             : active.form === 'samples'
-              ? <SamplesEditor snapshot={snapshot} onSave={samples => commit(['samples'], { samples })} busy={busy} />
-              : <RecordTable kind={active.form} snapshot={snapshot} onRemove={id => remove(active.list, id)} />}
+              ? <SamplesEditor snapshot={snapshot} onSave={(tableId, rows) => commit(['samples'], current => ({ samples: { ...(current.samples ?? {}), [tableId]: rows } }))} busy={busy} />
+              : <RecordTable kind={active.form} snapshot={snapshot} onRemove={id => remove(active.list, id)} busy={busy} />}
         </div>
       </div>
       <div className="mbar"><Button variant="outline" fullWidth onClick={onBack}>{t('app.scenario.back')}</Button></div>
@@ -97,16 +98,16 @@ export function ScenarioPage({ scenario, question, section, setSection, onChange
       <GrantDrawer opened={drawer && active.form === 'grant'} onClose={() => setDrawer(false)} snapshot={snapshot} busy={busy}
         submitIssues={issues && drawer ? <Issues issues={issues} /> : null}
         onSubmit={async ({ records }) => {
-          const ok = await commit(['grants', 'filters'], {
-            grants: [...(snapshot.grants ?? []), records.grant],
-            ...(records.filter ? { filters: [...(snapshot.filters ?? []), records.filter] } : {}),
-          });
+          const ok = await commit(['grants', 'filters'], current => ({
+            grants: [...(current.grants ?? []), records.grant],
+            ...(records.filter ? { filters: [...(current.filters ?? []), records.filter] } : {}),
+          }));
           if (ok) setDrawer(false);
         }} />
       {['resource', 'principal', 'expression', 'filter'].includes(active.form) && (
         <RecordDrawer kind={active.form} opened={drawer} onClose={() => setDrawer(false)} snapshot={snapshot} busy={busy} issues={issues}
           onSubmit={async (collection, record) => {
-            const ok = await commit([collection], { [collection]: [...(snapshot[collection] ?? []), record] });
+            const ok = await commit([collection], current => ({ [collection]: [...(current[collection] ?? []), record] }));
             if (ok) setDrawer(false);
           }} />
       )}
@@ -139,7 +140,9 @@ function grantResource(grant, snapshot, t) {
   const selector = grant.selector ?? {};
   if (selector.type === 'named') return resourceLabel(snapshot, selector.resourceId);
   if (selector.type === 'allTables') return t('app.grant.allTablesIn', { database: resourceLabel(snapshot, selector.databaseId) });
-  if (selector.type === 'tagPolicy') return t('app.grant.tagPolicyOf', { expression: selector.expressionId ?? 'LF-Tag' });
+  if (selector.type === 'tagPolicy') {
+    return t(selector.resourceType === 'database' ? 'app.grant.tagPolicyOfDatabase' : 'app.grant.tagPolicyOf', { expression: selector.expressionId ?? 'LF-Tag' });
+  }
   if (selector.type === 'anyTable') return t('app.grant.anyTableIn', { catalog: resourceLabel(snapshot, selector.catalogId) });
   return selector.type ?? '—';
 }
@@ -151,11 +154,12 @@ function grantScope(grant, t) {
   return '—';
 }
 
-function RecordTable({ kind, snapshot, onRemove }) {
+function RecordTable({ kind, snapshot, onRemove, busy }) {
   const { t, has } = useI18n();
   const typeLabel = type => has('ui.type.' + type) ? t('ui.type.' + type) : type;
+  // While a change is being validated, further deletes wait; they would otherwise start from an outdated scenario.
   const del = (id, name) => (
-    <ActionIcon variant="subtle" color="red" aria-label={t('app.scenario.delete', { name })} onClick={() => onRemove(id)}>
+    <ActionIcon variant="subtle" color="red" aria-label={t('app.scenario.delete', { name })} onClick={() => onRemove(id)} disabled={busy}>
       <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>
     </ActionIcon>
   );
@@ -186,7 +190,9 @@ function RecordTable({ kind, snapshot, onRemove }) {
         <code key="f">{[item.columns?.include && 'include ' + item.columns.include.join(','), item.columns?.exclude && 'exclude ' + item.columns.exclude.join(','), item.predicate].filter(Boolean).join(' · ') || '—'}</code>]),
     },
   }[kind];
+  // At narrow widths the table scrolls inside its own box instead of widening the page.
   return (
+    <div className="grid-scroll">
     <Table className="res-table" withTableBorder verticalSpacing="sm">
       <Table.Thead><Table.Tr>{configs.head.map((code, index) => <Table.Th key={index}>{code ? t(code) : <span className="visually-hidden">{t('app.col.actions')}</span>}</Table.Th>)}</Table.Tr></Table.Thead>
       <Table.Tbody>
@@ -195,6 +201,7 @@ function RecordTable({ kind, snapshot, onRemove }) {
         )) : <Table.Tr><Table.Td colSpan={configs.head.length}>{t('app.scenario.empty')}</Table.Td></Table.Tr>}
       </Table.Tbody>
     </Table>
+    </div>
   );
 }
 
@@ -341,23 +348,20 @@ function RecordDrawer({ kind, opened, onClose, snapshot, onSubmit, busy, issues 
   );
 }
 
-/** Sample rows per table. An empty cell means "not collected"; the literal NULL is a SQL NULL. */
+/**
+ * Sample rows per table. Cells that are not edited keep their original JSON value; edited cells are read as
+ * text (blank: not collected, NULL: SQL NULL, "…": that exact string). See src/model/samples.js.
+ */
 function SamplesEditor({ snapshot, onSave, busy }) {
   const { t } = useI18n();
   const tables = (snapshot.resources ?? []).filter(item => ['table', 'view'].includes(item.type) && item.columns?.length);
   const [tableId, setTableId] = useState(tables[0]?.id ?? '');
   const table = tables.find(item => item.id === tableId);
   const columns = (table?.columns ?? []).map(column => column.name);
-  const toRows = () => (snapshot.samples?.[tableId] ?? []).map(row => Object.fromEntries(columns.map(name => [name,
-    Object.hasOwn(row, name) ? (row[name] === null ? 'NULL' : String(row[name])) : ''])));
-  const [rows, setRows] = useState(toRows);
-  useEffect(() => setRows(toRows()), [tableId, snapshot]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [rows, setRows] = useState(() => editRows(snapshot.samples?.[tableId]));
+  useEffect(() => setRows(editRows(snapshot.samples?.[tableId])), [tableId, snapshot]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!tables.length) return <Text c="dimmed">{t('app.samples.noTables')}</Text>;
-  const save = () => {
-    const values = rows.map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== '')
-      .map(([key, value]) => [key, value === 'NULL' ? null : value])));
-    onSave({ ...(snapshot.samples ?? {}), [tableId]: values });
-  };
+  const edit = (index, name, text) => setRows(rows.map((row, i) => i === index ? { ...row, edits: { ...row.edits, [name]: text } } : row));
   return (
     <Stack gap="sm">
       <Select label={t('app.col.table')} data={tables.map(item => ({ value: item.id, label: resourceLabel(snapshot, item.id) }))} value={tableId} onChange={value => value && setTableId(value)} allowDeselect={false} w={280} />
@@ -370,9 +374,9 @@ function SamplesEditor({ snapshot, onSave, busy }) {
               <Table.Tr key={index}>
                 <Table.Td>{index + 1}</Table.Td>
                 {columns.map(name => (
-                  <Table.Td key={name}><TextInput size="xs" aria-label={t('app.samples.cell', { row: index + 1, column: name })} value={row[name] ?? ''}
+                  <Table.Td key={name}><TextInput size="xs" aria-label={t('app.samples.cell', { row: index + 1, column: name })} value={cellText(row, name)}
                     placeholder={t('app.grid.notCollected')} classNames={{ input: 'code-input' }}
-                    onChange={event => setRows(rows.map((item, i) => i === index ? { ...item, [name]: event.currentTarget.value } : item))} /></Table.Td>
+                    onChange={event => edit(index, name, event.currentTarget.value)} /></Table.Td>
                 ))}
                 <Table.Td><ActionIcon variant="subtle" color="red" aria-label={t('app.samples.removeRow', { row: index + 1 })} onClick={() => setRows(rows.filter((_, i) => i !== index))}>✕</ActionIcon></Table.Td>
               </Table.Tr>
@@ -381,8 +385,8 @@ function SamplesEditor({ snapshot, onSave, busy }) {
         </Table>
       </div>
       <Group>
-        <Button variant="default" onClick={() => setRows([...rows, Object.fromEntries(columns.map(name => [name, '']))])}>{t('app.samples.addRow')}</Button>
-        <Button onClick={save} loading={busy}>{t('app.samples.save')}</Button>
+        <Button variant="default" onClick={() => setRows([...rows, blankRow()])}>{t('app.samples.addRow')}</Button>
+        <Button onClick={() => onSave(tableId, samplesFromEdits(rows))} loading={busy}>{t('app.samples.save')}</Button>
       </Group>
     </Stack>
   );

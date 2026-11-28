@@ -24,32 +24,16 @@ jobs:
       - run: node --test
       - run: npm run build
       - run: node scripts/smoke.mjs
-
-  prepare:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: check
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version-file: mise.toml
-          package-manager-cache: false
-      - run: npm ci
-      - run: npm run build
-      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+      - run: node scripts/browser-check.mjs
+      # Deploy exactly the dist/ that passed the checks above; it is not rebuilt for deployment.
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
           path: ./dist
 
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: prepare
+    needs: check
     runs-on: ubuntu-latest
     concurrency:
       group: github-pages

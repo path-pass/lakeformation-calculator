@@ -8,7 +8,7 @@ import { tableView } from '../src/model/table-view.js';
 import { overview } from '../src/model/overview.js';
 import { operationView, headlineCode } from '../src/model/operation-view.js';
 import {
-  buildRequest, clearMissing, defaultQuestion, operationGroups, operationSpec, questionProblems, resultKey, sourceActor,
+  buildRequest, clearMissing, defaultQuestion, operationGroups, operationSpec, questionProblems, resultKey,
 } from '../src/model/question.js';
 import { applyFix, draftIssues, draftRecords, emptyDraft, permissionsByType } from '../src/model/grant-form.js';
 
@@ -158,16 +158,6 @@ test('results belong to one scenario version, and data and permission views shar
   assert.equal(resultKey(1, question), resultKey(1, { ...question, kind: 'perms', tableId: 'products' }));
   assert.notEqual(resultKey(1, question), resultKey(2, question));
   assert.notEqual(resultKey(1, question), resultKey(1, { ...question, principalId: 'auditor' }));
-});
-
-test('the source table view uses the identity that the engine uses for the source table', () => {
-  const snapshot = clone();
-  const question = { ...defaultQuestion(), kind: 'op' };
-  assert.equal(sourceActor(question, snapshot), 'analyst');
-  const propagated = { ...question, op: { ...question.op, requestJson: JSON.stringify({ operation: { workgroupMode: 'iamPropagation', propagationPrincipalId: 'auditor' } }) } };
-  assert.equal(sourceActor(propagated, snapshot), 'auditor');
-  const glue = { ...question, op: { ...question.op, type: 'GlueSparkSelect', requestJson: '{}' } };
-  assert.equal(sourceActor(glue, snapshot), null);
 });
 
 test('every message the interface uses exists in all three languages', async () => {

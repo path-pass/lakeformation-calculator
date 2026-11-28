@@ -27,7 +27,7 @@ export const resourceKinds = ['table', 'database', 'allTables', 'tagPolicy', 'ot
 
 export function emptyDraft(principalId = '') {
   return {
-    principalId, kind: 'table', resourceId: '', expressionId: '', permissions: ['SELECT'], grantable: false,
+    principalId, kind: 'table', resourceId: '', expressionId: '', tagResourceType: 'table', permissions: ['SELECT'], grantable: false,
     columnsMode: 'all', columns: [], rowsMode: 'all', predicate: '', filterId: '',
   };
 }
@@ -45,8 +45,12 @@ export function candidates(kind, snapshot) {
   return [];
 }
 
+/** Resource types an LF-Tag grant can target; the expression matches databases or tables of that type. */
+export const tagResourceTypes = ['table', 'database'];
+
 export function allowedPermissions(draft, snapshot) {
-  if (draft.kind === 'allTables' || draft.kind === 'tagPolicy') return sorted([...permissionsByType.table, 'ALL']);
+  if (draft.kind === 'tagPolicy') return sorted([...permissionsByType[draft.tagResourceType === 'database' ? 'database' : 'table'], 'ALL']);
+  if (draft.kind === 'allTables') return sorted([...permissionsByType.table, 'ALL']);
   if (draft.kind === 'database') return sorted([...permissionsByType.database, 'ALL']);
   const resource = resourceFor(draft, snapshot);
   const list = permissionsByType[resource?.type ?? (draft.kind === 'table' ? 'table' : '')] ?? [];
@@ -62,6 +66,23 @@ export function hasLimits(draft) {
   return draft.columnsMode !== 'all' || draft.rowsMode !== 'all';
 }
 
+/** The scenario data filter a draft uses for its rows, if it picks an existing one. */
+export function existingFilter(draft, snapshot) {
+  return draft.rowsMode === 'existing' && draft.filterId ? (snapshot.filters ?? []).find(item => item.id === draft.filterId) : undefined;
+}
+
+/** Which column selection the grant would carry: the form's own, or the one of the existing filter it uses. */
+function columnSelection(draft, snapshot) {
+  if (!limitsAllowed(draft)) return undefined;
+  if (draft.rowsMode === 'existing') return existingFilter(draft, snapshot)?.columns;
+  return draft.columnsMode === 'all' ? undefined : { [draft.columnsMode]: draft.columns };
+}
+
+/** R5: a grant that excludes columns, directly or through its data filter, cannot carry the grant option. */
+export function grantableBlocked(draft, snapshot) {
+  return !!columnSelection(draft, snapshot)?.exclude;
+}
+
 /**
  * Problems that block submission, each with the fixes the form offers inline.
  * `warnings` do not block: the simulator will report the matching unknown.
@@ -69,8 +90,13 @@ export function hasLimits(draft) {
 export function draftIssues(draft, snapshot) {
   const issues = [];
   const warnings = [];
+  const exists = (collection, id) => (snapshot[collection] ?? []).some(item => item.id === id);
+  const deleted = (field, id) => issues.push({ field, code: 'app.grant.issue.deleted', params: { name: id } });
   if (!draft.principalId) issues.push({ field: 'principalId', code: 'app.grant.issue.principal' });
-  if (draft.kind === 'tagPolicy' ? !draft.expressionId : !draft.resourceId) issues.push({ field: 'resource', code: 'app.grant.issue.resource' });
+  else if (!exists('principals', draft.principalId)) deleted('principalId', draft.principalId);
+  const resourceId = draft.kind === 'tagPolicy' ? draft.expressionId : draft.resourceId;
+  if (!resourceId) issues.push({ field: 'resource', code: 'app.grant.issue.resource' });
+  else if (!exists(draft.kind === 'tagPolicy' ? 'expressions' : 'resources', resourceId)) deleted('resource', resourceId);
   if (!draft.permissions.length) issues.push({ field: 'permissions', code: 'app.grant.issue.permissions' });
   const allowed = allowedPermissions(draft, snapshot);
   const invalid = draft.permissions.filter(permission => !allowed.includes(permission));
@@ -88,10 +114,16 @@ export function draftIssues(draft, snapshot) {
     if (draft.columnsMode !== 'all' && !draft.columns.length) issues.push({ field: 'columns', code: 'app.grant.issue.columns' });
     if (draft.rowsMode === 'filter' && !draft.predicate.trim()) issues.push({ field: 'predicate', code: 'app.grant.issue.predicate' });
     if (draft.rowsMode === 'existing' && !draft.filterId) issues.push({ field: 'filterId', code: 'app.grant.issue.filter' });
+    else if (draft.rowsMode === 'existing' && !existingFilter(draft, snapshot)) deleted('filterId', draft.filterId);
+    // An existing data filter brings its own columns; the grant cannot also restrict columns itself.
+    if (draft.rowsMode === 'existing' && draft.columnsMode !== 'all') {
+      issues.push({ field: 'filterColumns', code: 'app.grant.issue.existingFilterColumns', fixes: ['allColumns', 'rowsAll'] });
+    }
   }
-  if (draft.grantable && limitsAllowed(draft) && draft.columnsMode === 'exclude') {
+  const selection = draft.grantable ? columnSelection(draft, snapshot) : undefined;
+  if (selection?.exclude) {
     issues.push({ field: 'grantable', code: 'app.grant.issue.grantableExclude', fixes: ['noGrantable'] });
-  } else if (draft.grantable && limitsAllowed(draft) && draft.columnsMode === 'include') {
+  } else if (selection?.include) {
     warnings.push({ field: 'grantable', code: 'app.grant.warn.grantableInclude' });
   }
   return { issues, warnings };
@@ -101,6 +133,8 @@ export function applyFix(draft, fix, snapshot) {
   if (fix === 'keepSelectOnly') return { ...draft, permissions: ['SELECT'] };
   if (fix === 'clearLimits') return { ...draft, columnsMode: 'all', columns: [], rowsMode: 'all', predicate: '', filterId: '' };
   if (fix === 'noGrantable') return { ...draft, grantable: false };
+  if (fix === 'allColumns') return { ...draft, columnsMode: 'all', columns: [] };
+  if (fix === 'rowsAll') return { ...draft, rowsMode: 'all', filterId: '' };
   if (fix === 'dropInvalid') {
     const allowed = allowedPermissions(draft, snapshot);
     return { ...draft, permissions: draft.permissions.filter(permission => allowed.includes(permission)) };
@@ -128,7 +162,7 @@ export function draftRecords(draft, snapshot) {
   else if (draft.kind === 'allTables') grant.selector = { type: 'allTables', databaseId: draft.resourceId };
   else {
     const expression = (snapshot.expressions ?? []).find(item => item.id === draft.expressionId);
-    grant.selector = { type: 'tagPolicy', catalogId: expression?.catalogId, resourceType: 'table', expressionId: draft.expressionId };
+    grant.selector = { type: 'tagPolicy', catalogId: expression?.catalogId, resourceType: draft.tagResourceType === 'database' ? 'database' : 'table', expressionId: draft.expressionId };
   }
   grant.permissions = [...draft.permissions];
   if (draft.grantable) grant.grantable = [...draft.permissions];

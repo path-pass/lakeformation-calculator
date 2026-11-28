@@ -15,8 +15,8 @@ function Logo() {
   );
 }
 
-/** Steps are buttons at every width; "Answer" is disabled until the current question can be answered. */
-export function TopBar({ page, onStep, canAnswer, locale, onLocale, menu }) {
+/** Steps are buttons at every width; "Answer" is enabled only while an answer for the current scenario and question exists. */
+export function TopBar({ page, onStep, canOpenAnswer, locale, onLocale, menu }) {
   const { t } = useI18n();
   const current = pages.indexOf(page);
   return (
@@ -25,7 +25,7 @@ export function TopBar({ page, onStep, canAnswer, locale, onLocale, menu }) {
       <nav className="steps" aria-label={t('app.steps')}>
         {pages.map((name, index) => (
           <UnstyledButton key={name} className={`step${index === current ? ' on' : ''}${index < current ? ' done' : ''}`}
-            aria-current={index === current ? 'step' : undefined} disabled={name === 'answer' && !canAnswer}
+            aria-current={index === current ? 'step' : undefined} disabled={name === 'answer' && !canOpenAnswer}
             onClick={() => onStep(name)}>
             <span className="n" aria-hidden="true">{index + 1}</span>{t('app.step.' + name)}
           </UnstyledButton>
@@ -56,7 +56,7 @@ export function TopBar({ page, onStep, canAnswer, locale, onLocale, menu }) {
       <nav className="msteps" aria-label={t('app.steps')}>
         {pages.map((name, index) => (
           <UnstyledButton key={name} className={`mstep${index === current ? ' on' : ''}`} aria-current={index === current ? 'step' : undefined}
-            disabled={name === 'answer' && !canAnswer} onClick={() => onStep(name)}>
+            disabled={name === 'answer' && !canOpenAnswer} onClick={() => onStep(name)}>
             {index + 1} {t('app.step.' + name)}
           </UnstyledButton>
         ))}

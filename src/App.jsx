@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Group, Modal, Text, Textarea } from '@mantine/core';
 import { demoSnapshot } from '../site/demo.mjs';
+import { DiagnosticError, msg } from '../site/diagnostics.mjs';
 import { useI18n } from './i18n.jsx';
-import { requestWork, issuesOf, download } from './work.js';
+import { requestWork, issuesOf, download, applyGroup } from './work.js';
 import { buildRequest, clearMissing, defaultQuestion, questionProblems, resultKey } from './model/question.js';
+import { createScenarioWriter } from './model/scenario-writes.js';
 import { TopBar } from './components/TopBar.jsx';
 import { AskPage } from './components/AskPage.jsx';
 import { AnswerPage } from './components/AnswerPage.jsx';
@@ -15,6 +17,9 @@ const blankSnapshot = () => ({ schemaVersion: 1, resources: [], principals: [], 
 export function App({ locale, onLocale }) {
   const { t } = useI18n();
   const [scenario, setScenario] = useState(() => ({ snapshot: structuredClone(demoSnapshot), version: 1, label: 'example', edited: false }));
+  // The latest scenario, also between a state update and the next render, so pending writes can check its version.
+  const latest = useRef(scenario);
+  const [writing, setWriting] = useState(false);
   const [question, setQuestion] = useState(defaultQuestion);
   const [page, setPage] = useState('ask');
   const [scenarioSection, setScenarioSection] = useState('grants');
@@ -62,9 +67,37 @@ export function App({ locale, onLocale }) {
     window.scrollTo?.(0, 0);
   };
 
-  const updateScenario = (snapshot, label) => setScenario(previous => ({
-    snapshot, version: previous.version + 1, label: label ?? previous.label, edited: label === undefined ? true : false,
-  }));
+  const updateScenario = (snapshot, label) => {
+    const previous = latest.current;
+    latest.current = { snapshot, version: previous.version + 1, label: label ?? previous.label, edited: label === undefined };
+    setScenario(latest.current);
+  };
+
+  // Every edit of the scenario goes through this writer: the worker validates it against the version it was made
+  // from, a second edit waits until the first is done, and a reply for an outdated version is dropped.
+  // A dropped reply is reported at the top of the page, which also covers the case where the page changed meanwhile.
+  const stale = useMemo(() => new DiagnosticError(msg('app.write.stale')), []);
+  const writer = useMemo(() => createScenarioWriter({
+    current: () => latest.current,
+    commit: snapshot => updateScenario(snapshot),
+    pending: new DiagnosticError(msg('app.write.pending')),
+    stale,
+  }), []); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Resolves to the applied snapshot, or undefined when the reply was dropped; validation errors reject. */
+  const writeScenario = useCallback(async make => {
+    setWriting(true);
+    try {
+      return await writer.write(make);
+    } catch (error) {
+      if (error !== stale) throw error;
+      setNotice({ issues: issuesOf(error) });
+      return undefined;
+    } finally {
+      setWriting(writer.pending());
+    }
+  }, [writer, stale]);
+  /** Apply a patch, computed from the scenario the edit starts from, to some snapshot keys. */
+  const writeGroup = useCallback((keys, patch) => writeScenario(snapshot => applyGroup(snapshot, keys, patch(snapshot))), [writeScenario]);
 
   // A different scenario starts with empty selections where its ids do not exist; "deleted" is only for edits.
   const loadSnapshot = (snapshot, label, nextPage = 'ask') => {
@@ -102,27 +135,27 @@ export function App({ locale, onLocale }) {
   return (
     <>
       <a className="skip-link" href="#main">{t('app.skip')}</a>
-      <TopBar page={page} onStep={go} canAnswer={canAnswer} locale={locale} onLocale={onLocale} menu={menu} />
+      <TopBar page={page} onStep={go} canOpenAnswer={ready} locale={locale} onLocale={onLocale} menu={menu} />
       <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={importFile} />
       <main id="main" tabIndex={-1}>
         {notice && <div className="wrap"><Issues issues={notice.issues} onClose={() => setNotice(undefined)} /></div>}
         {page === 'ask' && (
           <AskPage scenario={scenario} question={question} setQuestion={setQuestion} problems={problems}
             onAnswer={() => go('answer')} onEditScenario={section => { if (section) setScenarioSection(section); go('scenario'); }}
-            onLoadExample={menu.loadExample} onScenario={snapshot => updateScenario(snapshot)} />
+            onLoadExample={menu.loadExample} writeGroup={writeGroup} writing={writing} />
         )}
         {page === 'answer' && (
           <AnswerPage scenario={scenario} question={question} setQuestion={setQuestion} answer={current}
             onRetry={run} onAsk={() => go('ask')} onEditScenario={section => { if (section) setScenarioSection(section); go('scenario'); }}
-            onScenario={updateScenario} />
+            writeGroup={writeGroup} writing={writing} />
         )}
         {page === 'scenario' && (
           <ScenarioPage scenario={scenario} question={question} section={scenarioSection} setSection={setScenarioSection}
-            onChange={snapshot => updateScenario(snapshot)} onBack={() => go('ask')} />
+            writeGroup={writeGroup} writing={writing} onBack={() => go('ask')} />
         )}
       </main>
-      <JsonModal opened={jsonOpen} snapshot={scenario.snapshot} onClose={() => setJsonOpen(false)}
-        onApply={next => { updateScenario(next); setJsonOpen(false); }} />
+      <JsonModal opened={jsonOpen} snapshot={scenario.snapshot} onClose={() => setJsonOpen(false)} writing={writing}
+        onApply={async text => { if (await writeScenario(() => requestWork('parse', { text }))) setJsonOpen(false); }} />
       <Modal opened={!!replace} onClose={() => setReplace(undefined)} title={t('app.replace.title')} lockScroll={false}>
         <Text>{t('app.replace.body')}</Text>
         <Group justify="flex-end" mt="md">
@@ -135,23 +168,19 @@ export function App({ locale, onLocale }) {
   );
 }
 
-function JsonModal({ opened, snapshot, onClose, onApply }) {
+function JsonModal({ opened, snapshot, onClose, onApply, writing }) {
   const { t } = useI18n();
   const [text, setText] = useState('');
   const [issues, setIssues] = useState(undefined);
-  const [busy, setBusy] = useState(false);
   useScrollLock(opened);
   useEffect(() => {
     if (opened) { setText(JSON.stringify(snapshot, null, 2)); setIssues(undefined); }
   }, [opened, snapshot]);
   const apply = async () => {
-    setBusy(true);
     try {
-      onApply(await requestWork('parse', { text }));
+      await onApply(text);
     } catch (error) {
       setIssues(issuesOf(error));
-    } finally {
-      setBusy(false);
     }
   };
   return (
@@ -161,7 +190,7 @@ function JsonModal({ opened, snapshot, onClose, onApply }) {
       {issues && <Issues issues={issues} />}
       <Group justify="flex-end" mt="md">
         <Button variant="default" onClick={onClose}>{t('app.cancel')}</Button>
-        <Button onClick={apply} loading={busy}>{t('app.json.apply')}</Button>
+        <Button onClick={apply} loading={writing}>{t('app.json.apply')}</Button>
       </Group>
     </Modal>
   );

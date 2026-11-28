@@ -3,11 +3,11 @@ import { Accordion, Anchor, Button, Group, Loader, SegmentedControl, Skeleton, T
 import { recordIds } from '../../site/evidence.mjs';
 import { isDiagnostic } from '../../site/diagnostics.mjs';
 import { useI18n } from '../i18n.jsx';
-import { requestWork, issuesOf, applyGroup } from '../work.js';
+import { requestWork, issuesOf } from '../work.js';
 import { tableView } from '../model/table-view.js';
 import { overview } from '../model/overview.js';
-import { operationView, headlineCode } from '../model/operation-view.js';
-import { operationSpec, sourceActor } from '../model/question.js';
+import { operationView, headlineCode, sourceRequest } from '../model/operation-view.js';
+import { operationSpec } from '../model/question.js';
 import { Dot, EvidenceList, Issues, StatusBadge, StatusMark, Term, principalLabel, resourceLabel } from './common.jsx';
 
 export function QuestionText({ question, snapshot }) {
@@ -42,7 +42,7 @@ function copyReasons(result, tm) {
   return navigator.clipboard.writeText(lines.join('\n'));
 }
 
-export function AnswerPage({ scenario, question, setQuestion, answer, onRetry, onAsk, onEditScenario, onScenario }) {
+export function AnswerPage({ scenario, question, setQuestion, answer, onRetry, onAsk, onEditScenario, writeGroup }) {
   const { t, tm } = useI18n();
   const { snapshot } = scenario;
   const ready = answer.status === 'ready';
@@ -52,9 +52,11 @@ export function AnswerPage({ scenario, question, setQuestion, answer, onRetry, o
   useEffect(() => setTab(defaultTab), [defaultTab]);
   const result = ready ? answer.result : undefined;
   const ov = useMemo(() => result && overview(result, snapshot), [result, snapshot]);
-  const actor = question.kind === 'op' ? sourceActor(question, snapshot) : question.principalId;
   const spec = operationSpec[question.op.type] ?? operationSpec.custom;
-  const hasSource = question.kind === 'op' && spec.columns && question.op.targetId && actor;
+  // The source table, and the identity the operation read it as, come from the calculated result.
+  const source = useMemo(() => result && question.kind === 'op' && spec.columns ? sourceRequest(result, snapshot) : null,
+    [result, question.kind, spec.columns, snapshot]);
+  const hasSource = !!source;
 
   const copy = async () => {
     try { await copyReasons(result, tm); setCopyState('ok'); } catch { setCopyState('denied'); }
@@ -70,7 +72,7 @@ export function AnswerPage({ scenario, question, setQuestion, answer, onRetry, o
       <Tabs value={tab} onChange={setTab} keepMounted={false} className="answer-tabs">
         <Tabs.List>
           {question.kind === 'op' && <Tabs.Tab value="op">{t('app.answer.tab.op')}</Tabs.Tab>}
-          {question.kind === 'op' && hasSource && <Tabs.Tab value="source">{t('app.answer.tab.source', { table: resourceLabel(snapshot, question.op.targetId) })}</Tabs.Tab>}
+          {question.kind === 'op' && hasSource && <Tabs.Tab value="source">{t('app.answer.tab.source', { table: resourceLabel(snapshot, source.tableId) })}</Tabs.Tab>}
           {question.kind !== 'op' && <Tabs.Tab value="table">{t('app.answer.tab.table', { table: resourceLabel(snapshot, question.tableId) })}</Tabs.Tab>}
           <Tabs.Tab value="perms" rightSection={ready && ov ? <span className="cnt">{ov.shownCount}</span> : undefined}>
             {t('app.answer.tab.perms', { principal: principalLabel(snapshot, question.principalId) })}
@@ -92,13 +94,13 @@ export function AnswerPage({ scenario, question, setQuestion, answer, onRetry, o
       {ready && (
         <div aria-live="polite">
           {tab === 'table' && <TableAnswer result={result} tableId={question.tableId} principalId={question.principalId}
-            snapshot={snapshot} onEditScenario={onEditScenario} onScenario={onScenario} />}
+            snapshot={snapshot} onEditScenario={onEditScenario} writeGroup={writeGroup} />}
           {tab === 'perms' && <Overview data={overview(result, snapshot, { databaseId: question.kind === 'perms' ? question.databaseId : '' })}
             snapshot={snapshot} principalId={question.principalId} onOpenTable={openTable} />}
           {tab === 'op' && <OperationAnswer result={result} question={question} snapshot={snapshot}
-            hasSource={hasSource} actor={actor} onSource={() => setTab('source')} />}
-          {tab === 'source' && <SourceView result={result} question={question} actor={actor} snapshot={snapshot}
-            onEditScenario={onEditScenario} onScenario={onScenario} />}
+            source={source} onSource={() => setTab('source')} />}
+          {tab === 'source' && source && <SourceView result={result} question={question} source={source} snapshot={snapshot}
+            onEditScenario={onEditScenario} writeGroup={writeGroup} />}
         </div>
       )}
     </div>
@@ -141,15 +143,15 @@ function CauseActions({ causes, onEditScenario, onMarkComplete }) {
   );
 }
 
-export function TableAnswer({ result, tableId, principalId, snapshot, onEditScenario, onScenario, actorNote }) {
+export function TableAnswer({ result, tableId, principalId, snapshot, onEditScenario, writeGroup, actorNote }) {
   const { t, locale } = useI18n();
   const view = tableView(result, tableId, snapshot);
   const [issues, setIssues] = useState(undefined);
   if (!view) return <Text c="dimmed">{t('app.data.noTable')}</Text>;
   const principal = principalLabel(snapshot, principalId);
-  const markComplete = onScenario ? async () => {
+  const markComplete = writeGroup ? async () => {
     try {
-      onScenario(await applyGroup(snapshot, ['completeness'], { completeness: { ...(snapshot.completeness ?? {}), grants: 'complete' } }));
+      await writeGroup(['completeness'], current => ({ completeness: { ...(current.completeness ?? {}), grants: 'complete' } }));
     } catch (error) { setIssues(issuesOf(error)); }
   } : undefined;
   const summary = [];
@@ -192,7 +194,7 @@ function columnHeader(column, t) {
   return <span className="cs s-unknown">{t('app.grid.unknown')}</span>;
 }
 
-function DataGrid({ view, principal }) {
+function DataGrid({ view, principal, title }) {
   const { t } = useI18n();
   const cellText = cell => {
     if (cell.status === 'allow') return cell.collected ? <span>{cell.value === null ? 'NULL' : String(cell.value)}</span> : <span className="nc">{t('app.grid.visibleNotCollected')}</span>;
@@ -202,7 +204,7 @@ function DataGrid({ view, principal }) {
   return (
     <div className="grid-card">
       <header>
-        <h3>{t('app.grid.title', { principal, table: view.resource.name })}</h3>
+        <h3>{title ?? t('app.grid.title', { principal, table: view.resource.name })}</h3>
         <div className="legend" aria-hidden="true">
           <span><i className="lg lg-v" />{t('app.grid.legend.visible')}</span>
           <span><i className="lg lg-h" />{t('app.grid.legend.hidden')}</span>
@@ -342,7 +344,7 @@ function StepRow({ step, snapshot, open }) {
   );
 }
 
-function OperationAnswer({ result, question, snapshot, hasSource, actor, onSource }) {
+function OperationAnswer({ result, question, snapshot, source, onSource }) {
   const { t } = useI18n();
   const view = operationView(result, question, snapshot);
   if (!view) return null;
@@ -353,8 +355,7 @@ function OperationAnswer({ result, question, snapshot, hasSource, actor, onSourc
   };
   const outcome = { allow: 'all', deny: 'none', unknown: 'unknown', notApplicable: 'unknown' }[view.status];
   const readPartial = view.resultRead && view.status === 'allow' && view.resultRead.status !== 'allow';
-  const tableData = hasSource && result.resources?.find(item => item.resource.id === question.op.targetId);
-  const sourceSummary = tableData && actor === question.principalId ? tableView(result, question.op.targetId, snapshot) : undefined;
+  const sourceSummary = source && source.actor === question.principalId ? tableView(result, source.tableId, snapshot) : undefined;
   return (
     <section aria-labelledby="op-title">
       <div className="verdict">
@@ -370,15 +371,15 @@ function OperationAnswer({ result, question, snapshot, hasSource, actor, onSourc
           <div className="srow"><Dot status={view.resultRead.status} /><div><b>{t('app.op.read')}</b> <span className="api">· athena:GetQueryResults</span></div><StatusBadge status={view.resultRead.status} /></div>
         </div>
       )}
-      {hasSource && (
+      {source && (
         <div className="see">
           {sourceSummary && sourceSummary.limited.length
-            ? <span>{t('app.op.sourceLimited', { table: resourceLabel(snapshot, question.op.targetId), column: sourceSummary.limited[0].name, predicate: sourceSummary.limited[0].predicate })}</span>
-            : <span>{t('app.op.sourceAs', { principal: principalLabel(snapshot, actor), table: resourceLabel(snapshot, question.op.targetId) })}</span>}
+            ? <span>{t('app.op.sourceLimited', { table: resourceLabel(snapshot, source.tableId), column: sourceSummary.limited[0].name, predicate: sourceSummary.limited[0].predicate })}</span>
+            : <span>{t('app.op.sourceAs', { principal: principalLabel(snapshot, source.actor), table: resourceLabel(snapshot, source.tableId) })}</span>}
           <Button variant="subtle" size="compact-sm" onClick={onSource}>{t('app.op.sourceOpen')}</Button>
         </div>
       )}
-      {question.kind === 'op' && operationSpec[question.op.type]?.columns && !actor && (
+      {question.kind === 'op' && operationSpec[question.op.type]?.columns && !source && (
         <Text size="sm" c="dimmed" mt="md">{t('app.op.sourceActorUnknown')}</Text>
       )}
       {view.list && (
@@ -389,7 +390,7 @@ function OperationAnswer({ result, question, snapshot, hasSource, actor, onSourc
               <Table.Tr key={item.id}><Table.Td>{item.name}</Table.Td><Table.Td><StatusBadge status={item.status} /></Table.Td></Table.Tr>
             ))}</Table.Tbody></Table>
           ) : <Text c="dimmed">{t('app.op.listEmpty')}</Text>}
-          {view.list.unresolved > 0 && <Text size="sm" mt="xs">{t('app.op.listUnresolved', { count: view.list.unresolved })}</Text>}
+          {view.list.unresolved.length > 0 && <UnresolvedItems items={view.list.unresolved} />}
         </div>
       )}
       {view.metadata && (
@@ -406,6 +407,7 @@ function OperationAnswer({ result, question, snapshot, hasSource, actor, onSourc
           <h4>{t('app.op.outputTitle')}</h4>
           {view.credential && <p>{t('app.op.credential', { level: String(view.credential) })}</p>}
           {view.viewRange && <p><StatusBadge status={view.viewRange.status} label={t('ui.step.viewRange') + ' · ' + t('app.status.' + view.viewRange.status)} /></p>}
+          {view.viewRange?.table && <DataGrid view={view.viewRange.table} title={t('app.op.viewRangeTitle', { view: resourceLabel(snapshot, view.targetId) })} />}
           <pre className="json">{JSON.stringify({ ...(view.vending ? { vending: view.vending } : {}), ...view.otherOutputs }, null, 2)}</pre>
         </div>
       )}
@@ -420,22 +422,43 @@ function OperationAnswer({ result, question, snapshot, hasSource, actor, onSourc
   );
 }
 
-/** The source table's visible data for the identity the operation actually used for the source table. */
-function SourceView({ result, question, actor, snapshot, onEditScenario, onScenario }) {
+/** List items the calculation could not decide, each with the evidence that left it open. */
+function UnresolvedItems({ items }) {
   const { t } = useI18n();
-  const [state, setState] = useState(actor === question.principalId ? { status: 'ready', result } : { status: 'busy' });
-  useEffect(() => {
-    if (actor === question.principalId) { setState({ status: 'ready', result }); return undefined; }
-    const controller = new AbortController();
-    setState({ status: 'busy' });
-    requestWork('simulate', { snapshot, query: { principalId: actor } }, controller.signal)
-      .then(value => setState({ status: 'ready', result: value.result }), error => !controller.signal.aborted && setState({ status: 'error', issues: issuesOf(error) }));
-    return () => controller.abort();
-  }, [actor, question.principalId, result, snapshot]);
-  const note = <Text className="actor-note" size="sm" mb="md">{t('app.op.sourceAsNote', { principal: principalLabel(snapshot, actor) })}</Text>;
-  if (state.status === 'busy') return <Busy />;
-  if (state.status === 'error') return <Issues issues={state.issues} />;
-  return <TableAnswer result={state.result} tableId={question.op.targetId} principalId={actor} snapshot={snapshot}
-    onEditScenario={onEditScenario} onScenario={onScenario} actorNote={note} />;
+  return (
+    <div className="unresolved">
+      <h5>{t('app.op.listUnresolvedTitle', { count: items.length })}</h5>
+      <Accordion multiple variant="separated" chevronPosition="right">
+        {items.map(item => (
+          <Accordion.Item key={item.id} value={item.id}>
+            <Accordion.Control icon={<Dot status={item.status} />}><span className="mono">{item.name}</span></Accordion.Control>
+            <Accordion.Panel><EvidenceList evidence={item.evidence} /></Accordion.Panel>
+          </Accordion.Item>
+        ))}
+      </Accordion>
+    </div>
+  );
 }
 
+/**
+ * The source table's visible data for the identity the operation used for it. The identity and table come
+ * from the calculated result, and the request keeps the original context (attributes, observations).
+ */
+function SourceView({ result, question, source, snapshot, onEditScenario, writeGroup }) {
+  const { t } = useI18n();
+  const same = source.actor === question.principalId;
+  const [state, setState] = useState(same ? { status: 'ready', result } : { status: 'busy' });
+  useEffect(() => {
+    if (same) { setState({ status: 'ready', result }); return undefined; }
+    const controller = new AbortController();
+    setState({ status: 'busy' });
+    requestWork('simulate', { snapshot, query: source.query }, controller.signal)
+      .then(value => setState({ status: 'ready', result: value.result }), error => !controller.signal.aborted && setState({ status: 'error', issues: issuesOf(error) }));
+    return () => controller.abort();
+  }, [same, source, result, snapshot]);
+  const note = <Text className="actor-note" size="sm" mb="md">{t('app.op.sourceAsNote', { principal: principalLabel(snapshot, source.actor) })}</Text>;
+  if (state.status === 'busy') return <Busy />;
+  if (state.status === 'error') return <Issues issues={state.issues} />;
+  return <TableAnswer result={state.result} tableId={source.tableId} principalId={source.actor} snapshot={snapshot}
+    onEditScenario={onEditScenario} writeGroup={writeGroup} actorNote={note} />;
+}

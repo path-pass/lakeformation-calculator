@@ -1,17 +1,21 @@
 // Shapes one table of a simulation result for the "what can they see" answer.
 // Statuses and row conditions are taken from rows.columns / rows.samples as computed; nothing is re-derived.
-import { decisionSignature, grantAndFilterRecords, normalStatus, uncertaintyCauses } from './evidence.js';
+import { decisionSignature, evidenceStatus, grantAndFilterRecords, normalStatus, uncertaintyCauses } from './evidence.js';
 
 const plainPredicates = new Set(['TRUE', 'FALSE', '?', undefined, null]);
 
+/**
+ * A visible column's row range is partly undetermined when its own evidence carries an unknown diagnostic.
+ * The condition text is only displayed: a literal '?' in it says nothing about the status.
+ */
 function columnScope(column) {
   const status = normalStatus(column.status);
   const predicate = column.predicate;
   if (status === 'deny') return { kind: 'hidden' };
   if (status === 'unknown') return { kind: 'unknown', predicate: plainPredicates.has(predicate) ? undefined : predicate };
   if (predicate === 'TRUE' || predicate === undefined) return { kind: 'allRows' };
-  if (String(predicate).includes('?')) return { kind: 'someRowsUnknown', predicate };
-  return { kind: 'someRows', predicate };
+  const undetermined = (column.evidence ?? []).some(item => evidenceStatus(item) === 'unknown' || item?.kind === 'missingEvidence');
+  return { kind: undetermined ? 'someRowsUnknown' : 'someRows', predicate };
 }
 
 export function tableView(result, tableId, snapshot) {

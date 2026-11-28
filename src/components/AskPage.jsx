@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { Alert, Button, Group, MultiSelect, SegmentedControl, Select, Text, Textarea, TextInput, UnstyledButton } from '@mantine/core';
 import { useI18n } from '../i18n.jsx';
-import { operationGroups, operationSpec, shareTypes } from '../model/question.js';
+import { defaultQuestion, operationGroups, operationSpec, reviseQuestion, shareTypes } from '../model/question.js';
 import { Issues, resourceLabel, principalLabel } from './common.jsx';
-import { applyGroup, issuesOf } from '../work.js';
+import { issuesOf } from '../work.js';
 import { GrantDrawer } from './GrantDrawer.jsx';
 
 const tableTypes = ['table', 'view'];
@@ -38,7 +38,10 @@ const renderOption = ({ option }) => (
   <div className="opt"><span>{option.label}</span>{option.description && <span className="opt-desc">{option.description}</span>}</div>
 );
 
-export function AskPage({ scenario, question, setQuestion, problems, onAnswer, onEditScenario, onLoadExample, onScenario }) {
+// Where in the scenario editor a deleted record can be restored.
+const restoreSection = { principals: 'principals', resources: 'resources', expressions: 'lfTags', filters: 'filters' };
+
+export function AskPage({ scenario, question, setQuestion, problems, onAnswer, onEditScenario, onLoadExample, writeGroup, writing }) {
   const { t, has, sentence } = useI18n();
   const { snapshot } = scenario;
   const [moreOpen, setMoreOpen] = useState(false);
@@ -46,8 +49,9 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
   const [saveIssues, setSaveIssues] = useState(undefined);
   const principals = usePrincipalOptions(snapshot);
   const problemOf = slot => problems.find(item => item.slot === slot);
-  const set = patch => setQuestion(previous => ({ ...previous, ...patch }));
-  const setOp = patch => setQuestion(previous => ({ ...previous, op: { ...previous.op, ...patch } }));
+  // Slot edits go through reviseQuestion, which drops observations that belonged to the previous request.
+  const set = patch => setQuestion(previous => reviseQuestion(previous, { ...previous, ...patch }));
+  const setOp = patch => setQuestion(previous => reviseQuestion(previous, { ...previous, op: { ...previous.op, ...patch } }));
   const counts = {
     principals: snapshot.principals?.length ?? 0,
     tables: (snapshot.resources ?? []).filter(item => tableTypes.includes(item.type)).length,
@@ -109,12 +113,14 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
     data: shareTypes.map(value => ({ value, label: t('app.share.' + value) })),
     value: question.op.shareType ?? 'LOCAL', onChange: value => setOp({ shareType: value }),
   });
+  const grantBroken = ['proposedGrant', 'recipient', 'grantResource', 'grantExpression', 'grantFilter'].some(slot => problemOf(slot));
   const grantSlot = spec.proposedGrant && (
-    <UnstyledButton className={`slot slot-button${problemOf('proposedGrant') ? ' slot-bad' : ''}`} aria-haspopup="dialog" onClick={() => setGrantOpen(true)}>
+    <UnstyledButton className={`slot slot-button${grantBroken ? ' slot-bad' : ''}`} aria-haspopup="dialog" onClick={() => setGrantOpen(true)}>
       {question.op.proposedGrant
         ? t('app.ask.grantSummary', {
           permissions: question.op.proposedGrant.records.grant.permissions.join(', '),
-          resource: resourceLabel(snapshot, question.op.proposedGrant.draft.resourceId || question.op.proposedGrant.draft.expressionId),
+          resource: question.op.proposedGrant.draft.kind === 'tagPolicy'
+            ? question.op.proposedGrant.draft.expressionId : resourceLabel(snapshot, question.op.proposedGrant.draft.resourceId),
           recipient: principalLabel(snapshot, question.op.proposedGrant.draft.principalId),
         })
         : t('app.slot.choose.proposedGrant')}
@@ -161,7 +167,8 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
           <Group gap="sm" wrap="wrap">
             <b>{t('app.ask.deletedAlert', { name: item.id })}</b>
             <Text size="sm">{t('app.ask.deletedHint.' + item.slot)}</Text>
-            <Button size="compact-sm" variant="default" onClick={() => onEditScenario(item.collection === 'principals' ? 'principals' : 'resources')}>{t('app.ask.restoreInScenario')}</Button>
+            {(item.slot === 'recipient' || item.slot.startsWith('grant')) && <Button size="compact-sm" variant="default" onClick={() => setGrantOpen(true)}>{t('app.ask.editGrant')}</Button>}
+            <Button size="compact-sm" variant="default" onClick={() => onEditScenario(restoreSection[item.collection])}>{t('app.ask.restoreInScenario')}</Button>
           </Group>
         </Alert>
       ))}
@@ -200,7 +207,7 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
           <Group gap="xs" mt="xs" wrap="wrap">
             {examples.map(example => (
               <Button key={example.label} variant="default" radius="xl" size="compact-md" className="chip"
-                onClick={() => setQuestion(previous => ({ ...previous, ...example.question, op: example.question.kind === 'op' ? { ...previous.op, type: 'AthenaSelect', targetId: 'orders', columns: ['id', 'total'] } : previous.op }))}>
+                onClick={() => setQuestion(previous => ({ ...previous, ...example.question, op: example.question.kind === 'op' ? defaultQuestion().op : previous.op }))}>
                 {example.label}
               </Button>
             ))}
@@ -211,13 +218,15 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
       <GrantDrawer opened={grantOpen} onClose={() => setGrantOpen(false)} snapshot={snapshot} mode="propose"
         initial={question.op.proposedGrant?.draft}
         onSubmit={proposed => { setOp({ proposedGrant: proposed }); setGrantOpen(false); }}
+        busy={writing}
         onSaveToScenario={async ({ draft, records }) => {
           // Saving writes the grant (and its new filter) to the scenario; the question then refers to the saved filter.
           try {
-            onScenario(await applyGroup(snapshot, ['grants', 'filters'], {
-              grants: [...(snapshot.grants ?? []), records.grant],
-              filters: [...(snapshot.filters ?? []), ...(records.filter ? [records.filter] : [])],
+            const applied = await writeGroup(['grants', 'filters'], current => ({
+              grants: [...(current.grants ?? []), records.grant],
+              filters: [...(current.filters ?? []), ...(records.filter ? [records.filter] : [])],
             }));
+            if (!applied) return;
             const savedDraft = records.filter ? { ...draft, rowsMode: 'existing', filterId: records.filter.id } : draft;
             setOp({ proposedGrant: { draft: savedDraft, records: { grant: records.grant } } });
             setGrantOpen(false);

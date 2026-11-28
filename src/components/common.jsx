@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ActionIcon, Alert, Anchor, Badge, Button, Group, Popover, Text, UnstyledButton } from '@mantine/core';
 import { useI18n } from '../i18n.jsx';
 import { docLinks, evidenceStatus, normalStatus } from '../model/evidence.js';
@@ -42,24 +42,34 @@ export const termLinks = {
 /**
  * A term with a short definition. The trigger is its own button and the definition is a separate
  * non-modal popover (Mantine sets aria-expanded/aria-controls); Esc closes it and returns focus.
+ * While it is open, Esc belongs to it alone: Mantine drawers and modals skip key events whose target carries
+ * data-mantine-stop-propagation, so an enclosing drawer stays open with its draft.
  */
 export function Term({ term, children, icon = false }) {
   const { t } = useI18n();
   const [opened, setOpened] = useState(false);
   const id = useId();
+  const trigger = useRef(null);
   const label = t(`app.term.${term}.name`);
+  const own = opened ? 'true' : undefined;
+  const close = event => {
+    if (event.key !== 'Escape' || !opened) return;
+    setOpened(false);
+    trigger.current?.focus();
+  };
+  const props = { ref: trigger, 'data-mantine-stop-propagation': own, onKeyDown: close, onClick: () => setOpened(value => !value) };
   return (
     <Popover opened={opened} onChange={setOpened} withArrow shadow="md" width={320} position="bottom-start" withinPortal={false}
       trapFocus={false} returnFocus closeOnEscape id={id}>
       <Popover.Target>
         {icon
-          ? <ActionIcon variant="subtle" color="gray" size="sm" radius="xl" className="help-icon"
-              aria-label={t('app.term.what', { term: label })} onClick={() => setOpened(value => !value)}>?</ActionIcon>
-          : <UnstyledButton className="term" onClick={() => setOpened(value => !value)}>{children ?? label}</UnstyledButton>}
+          ? <ActionIcon variant="subtle" color="gray" size="sm" radius="xl" className="help-icon" aria-label={t('app.term.what', { term: label })} {...props}>?</ActionIcon>
+          : <UnstyledButton className="term" {...props}>{children ?? label}</UnstyledButton>}
       </Popover.Target>
-      <Popover.Dropdown className="term-pop" role="dialog" aria-label={label}>
+      <Popover.Dropdown className="term-pop" role="dialog" aria-label={label} data-mantine-stop-propagation="true">
         <Text size="sm">{t(`app.term.${term}.def`)}</Text>
-        {termLinks[term] && <Anchor href={termLinks[term]} target="_blank" rel="noopener noreferrer" size="sm" mt={6} display="inline-block">{t('app.awsDocs')}</Anchor>}
+        {termLinks[term] && <Anchor href={termLinks[term]} target="_blank" rel="noopener noreferrer" size="sm" mt={6} display="inline-block"
+          data-mantine-stop-propagation="true">{t('app.awsDocs')}</Anchor>}
       </Popover.Dropdown>
     </Popover>
   );

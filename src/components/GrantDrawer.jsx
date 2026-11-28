@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Alert, Button, Chip, Drawer, Group, MultiSelect, Radio, SegmentedControl, Select, Stack, Switch, Text, Textarea } from '@mantine/core';
 import { useI18n } from '../i18n.jsx';
 import {
-  allowedPermissions, applyFix, candidates, draftIssues, draftRecords, emptyDraft, hasLimits, limitsAllowed, resourceKinds,
+  allowedPermissions, applyFix, candidates, draftIssues, draftRecords, emptyDraft, existingFilter, grantableBlocked, hasLimits,
+  limitsAllowed, resourceKinds, tagResourceTypes,
 } from '../model/grant-form.js';
 import { resourceLabel, Term, useScrollLock } from './common.jsx';
 
@@ -27,6 +28,13 @@ export function GrantDrawer({ opened, onClose, snapshot, mode = 'scenario', init
   const limitIssue = issueFor('limits');
   const limitsOpen = limitsAllowed(draft) || hasLimits(draft);
   const filters = (snapshot.filters ?? []).filter(item => item.tableId === draft.resourceId);
+  const chosenFilter = existingFilter(draft, snapshot);
+  const filterColumns = chosenFilter?.columns?.include ? t('app.grant.scopeInclude', { columns: chosenFilter.columns.include.join(', ') })
+    : chosenFilter?.columns?.exclude ? t('app.grant.scopeExclude', { columns: chosenFilter.columns.exclude.join(', ') }) : t('app.grant.columnsAll');
+  const blocked = grantableBlocked(draft, snapshot);
+  const fixButtons = issue => issue?.fixes?.map(fix => (
+    <Button key={fix} ml="xs" size="compact-xs" variant="default" onClick={() => setDraft(applyFix(draft, fix, snapshot))}>{t('app.grant.fix.' + fix)}</Button>
+  ));
 
   const options = draft.kind === 'tagPolicy'
     ? (snapshot.expressions ?? []).map(item => ({ value: item.id, label: item.name ?? item.id }))
@@ -57,6 +65,11 @@ export function GrantDrawer({ opened, onClose, snapshot, mode = 'scenario', init
             value={(draft.kind === 'tagPolicy' ? draft.expressionId : draft.resourceId) || null}
             onChange={value => update(draft.kind === 'tagPolicy' ? { expressionId: value } : { resourceId: value, columns: [], filterId: '' })}
             error={issueText(issueFor('resource'))} />
+          {draft.kind === 'tagPolicy' && (
+            <SegmentedControl mt="xs" fullWidth size="xs" value={draft.tagResourceType ?? 'table'} aria-label={t('app.grant.tagResourceType')}
+              onChange={tagResourceType => update({ tagResourceType })}
+              data={tagResourceTypes.map(value => ({ value, label: t('app.grant.tagMatches.' + value) }))} />
+          )}
         </div>
 
         <div>
@@ -83,11 +96,13 @@ export function GrantDrawer({ opened, onClose, snapshot, mode = 'scenario', init
           )}
           {limitsOpen && (
             <Stack gap="md" className="limits-fields">
-              <Radio.Group label={t('app.grant.columns')} value={draft.columnsMode} onChange={value => update({ columnsMode: value })}>
+              <Radio.Group label={t('app.grant.columns')} value={draft.columnsMode} onChange={value => update({ columnsMode: value })}
+                description={draft.rowsMode === 'existing' ? t('app.grant.columnsFromFilter') : undefined}>
                 <Stack gap={6} mt={6}>
                   <Radio value="all" label={t('app.grant.columnsAll')} />
-                  <Radio value="include" label={t('app.grant.columnsInclude')} />
-                  <Radio value="exclude" label={t('app.grant.columnsExclude')} />
+                  {/* An existing data filter brings its own columns, so the grant cannot add column limits of its own. */}
+                  <Radio value="include" label={t('app.grant.columnsInclude')} disabled={draft.rowsMode === 'existing' && draft.columnsMode !== 'include'} />
+                  <Radio value="exclude" label={t('app.grant.columnsExclude')} disabled={draft.rowsMode === 'existing' && draft.columnsMode !== 'exclude'} />
                 </Stack>
               </Radio.Group>
               {draft.columnsMode !== 'all' && (
@@ -110,13 +125,19 @@ export function GrantDrawer({ opened, onClose, snapshot, mode = 'scenario', init
                 <Select aria-label={t('app.grant.filterPick')} data={filters.map(item => ({ value: item.id, label: `${item.id} · ${item.predicate ?? ''}` }))}
                   value={draft.filterId || null} onChange={value => update({ filterId: value })} error={issueText(issueFor('filterId'))} />
               )}
+              {chosenFilter && (
+                <Text size="sm" className="filter-scope">{t('app.grant.filterScope', { columns: filterColumns, rows: chosenFilter.predicate ?? t('app.grant.rowsAll') })}</Text>
+              )}
+              {issueFor('filterColumns') && (
+                <Text c="red.8" size="sm" role="alert">{issueText(issueFor('filterColumns'))}{fixButtons(issueFor('filterColumns'))}</Text>
+              )}
             </Stack>
           )}
         </div>
 
         <div>
           <Group gap={6}>
-            <Switch label={t('app.grant.grantable')} checked={draft.grantable} disabled={draft.columnsMode === 'exclude' && limitsAllowed(draft) && !draft.grantable}
+            <Switch label={t('app.grant.grantable')} checked={draft.grantable} disabled={blocked && !draft.grantable}
               onChange={event => update({ grantable: event.currentTarget.checked })} />
             <Term term="grantable" icon />
           </Group>

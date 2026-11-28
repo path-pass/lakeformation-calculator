@@ -109,7 +109,7 @@ main:focus { outline: none; }
 .lg-v { background: var(--allow-cell); border: 1px solid #a9d8b5; }
 .lg-h { background: repeating-linear-gradient(135deg, #eceff2 0 4px, #f7f8fa 4px 8px); border: 1px solid #cfd7de; }
 .lg-u { background: var(--unknown-soft); border: 1.5px solid #c9bdf2; }
-.grid-scroll { overflow-x: auto; }
+.grid-scroll { overflow-x: auto; position: relative; }
 table.vis { width: 100%; border-collapse: separate; border-spacing: 0; }
 table.vis th { text-align: left; padding: 12px 16px 10px; vertical-align: bottom; border-bottom: 1px solid var(--line); background: #fafbfc; }
 table.vis .cn { font-family: var(--mono); font-size: 14px; font-weight: 650; display: flex; align-items: center; white-space: nowrap; }
@@ -155,6 +155,10 @@ td.c-unknown .nc { color: var(--unknown); }
 .see { margin-top: 18px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 14px; border-radius: 8px; background: var(--primary-soft); }
 .outbox, .timeline-card { margin-top: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
 .outbox h4, .timeline-card h4 { font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+.unresolved { margin-top: 12px; }
+.unresolved h5 { font-size: 13px; margin-bottom: 6px; }
+.outbox .grid-card { margin-top: 12px; }
+.filter-scope { color: var(--muted); }
 .kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 14px; }
 .kv .k { color: var(--muted); }
 pre.json { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; max-height: 320px; overflow: auto; }

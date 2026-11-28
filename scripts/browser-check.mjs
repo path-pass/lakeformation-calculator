@@ -1,0 +1,387 @@
+// Drives the built page (dist/) in headless Chrome at 360 px through the React entry and its real calculation
+// worker, over the Chrome DevTools Protocol with Node's own WebSocket (no extra dependencies).
+// It checks the interactions fixed after the review of the redesigned UI and records every CSP violation,
+// uncaught error and console error; the run fails unless there are none.
+// Chrome runs with a fresh profile in a temporary directory and can reach only the loopback server.
+// Run `npm run build` first. Set CHROME_PATH when Chrome is not in a usual place, LF_SIM_SHOTS to a directory
+// to save a 360 px screenshot after each passing check, and LF_SIM_TRACE=1 to log every protocol call.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { demoSnapshot } from '../site/demo.mjs';
+import { msg } from '../site/diagnostics.mjs';
+import { formatMessage } from '../site/i18n.mjs';
+import { serveDist } from './serve-dist.mjs';
+
+const text = (code, params) => formatMessage('en', msg(code, params));
+const trace = process.env.LF_SIM_TRACE ? (...args) => console.error('[browser-check]', ...args) : () => {};
+const chromes = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser'].filter(Boolean);
+
+async function findChrome() {
+  for (const path of chromes) {
+    try { await access(path); return path; } catch { /* Try the next location. */ }
+  }
+  throw new Error('Chrome not found; set CHROME_PATH');
+}
+
+// Runs in the page before its own scripts: records CSP violations and downloads, and lets the check delay
+// worker replies and wait until none is pending.
+const pageHooks = `(() => {
+  const check = window.__check = { csp: [], downloads: [], pending: 0, delay: 0 };
+  document.addEventListener('securitypolicyviolation', event => check.csp.push(event.effectiveDirective + ' ' + event.blockedURI));
+  if (!localStorage.getItem('lf-sim-language')) localStorage.setItem('lf-sim-language', 'en');
+  const Native = window.Worker;
+  window.Worker = class extends Native {
+    postMessage(...args) { check.pending++; return super.postMessage(...args); }
+    set onmessage(handler) {
+      super.onmessage = handler && (event => {
+        const run = () => { check.pending--; handler.call(this, event); };
+        if (check.delay) setTimeout(run, check.delay); else run();
+      });
+    }
+    get onmessage() { return super.onmessage; }
+  };
+  const blobs = new Map();
+  const createObjectURL = URL.createObjectURL;
+  URL.createObjectURL = blob => { const url = createObjectURL.call(URL, blob); blobs.set(url, blob); return url; };
+  const click = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    if (this.download && blobs.has(this.href)) { check.downloads.push({ name: this.download, blob: blobs.get(this.href) }); return; }
+    return click.call(this);
+  };
+  const visible = element => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden';
+  const nameOf = element => (element.getAttribute('aria-label') || element.textContent || '').replace(/\\s+/g, ' ').trim();
+  window.__find = (selector, name) => [...document.querySelectorAll(selector)].find(element => visible(element) && (name === undefined || nameOf(element) === name));
+  window.__option = name => [...document.querySelectorAll('[role=option]')].find(element => visible(element) && nameOf(element).startsWith(name));
+  window.__input = label => {
+    const element = [...document.querySelectorAll('label')].find(item => visible(item) && nameOf(item).replace(/ \\*$/, '') === label);
+    return element && document.getElementById(element.htmlFor);
+  };
+  window.__set = (element, value) => {
+    // The native setter, so React sees the change as user input.
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+})();`;
+
+class Page {
+  constructor(socket, sessionId) {
+    this.socket = socket;
+    this.sessionId = sessionId;
+  }
+  send(method, params = {}) { trace(method, method === 'Runtime.evaluate' ? params.expression.slice(0, 120) : ''); return this.socket.send(method, params, this.sessionId); }
+  async eval(expression) {
+    const { result, exceptionDetails } = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (exceptionDetails) throw new Error(`${exceptionDetails.exception?.description ?? exceptionDetails.text}\n in: ${expression}`);
+    return result.value;
+  }
+  async waitFor(expression, label = expression, timeout = 8000) {
+    const end = Date.now() + timeout;
+    for (;;) {
+      const value = await this.eval(expression);
+      if (value) return value;
+      if (Date.now() > end) throw new Error('Timed out waiting for ' + label);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+  /** Clicks the centre of the element an expression returns, with real mouse events, once it stops moving. */
+  async click(element, label = element) {
+    const where = `(() => { const element = ${element}; if (!element) return null;
+      element.scrollIntoView({ block: 'center' }); const box = element.getBoundingClientRect();
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      // Only when nothing (a closing menu, an overlay) covers the element.
+      return element.contains(document.elementFromPoint(x, y)) ? JSON.stringify({ x, y }) : null; })()`;
+    let box = await this.waitFor(where, label);
+    for (let settled = false; !settled;) {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const again = await this.waitFor(where, label);
+      settled = again === box;
+      box = again;
+    }
+    box = JSON.parse(box);
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await this.send('Input.dispatchMouseEvent', { type, x: box.x, y: box.y, button: 'left', clickCount: 1 });
+    }
+  }
+  button(name) { return this.click(`__find('button, [role=tab], [role=menuitem], label', ${JSON.stringify(name)})`, `button "${name}"`); }
+  async choose(label, option) {
+    await this.click(`(__find('input[aria-label=${JSON.stringify(label)}]') ?? __input(${JSON.stringify(label)}))`, `select "${label}"`);
+    await this.click(`__option(${JSON.stringify(option)})`, `option "${option}"`);
+  }
+  async key(key) {
+    const codes = { Enter: [13, '\r'], Escape: [27], Tab: [9] };
+    const [code, keyText] = codes[key];
+    await this.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode: code, ...(keyText ? { text: keyText } : {}) });
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: code });
+  }
+  /** Waits until no worker request is pending. */
+  idle() { return this.waitFor('window.__check.pending === 0', 'the worker to answer'); }
+  async exportedScenario() {
+    await this.eval('window.__check.downloads.length = 0');
+    await this.button(text('app.menu.label'));
+    await this.button(text('app.menu.exportScenario'));
+    return JSON.parse(await this.waitFor(`window.__check.downloads[0]?.blob.text()`, 'the exported scenario'));
+  }
+}
+
+function connect(url) {
+  const socket = new WebSocket(url);
+  const pending = new Map();
+  const listeners = [];
+  let next = 0;
+  socket.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    trace('<', message.id ?? message.method, message.error ? JSON.stringify(message.error) : '');
+    if (message.id === undefined) return listeners.forEach(listener => listener(message));
+    const { resolve, reject } = pending.get(message.id);
+    pending.delete(message.id);
+    if (message.error) reject(new Error(message.error.message));
+    else resolve(message.result);
+  };
+  return new Promise((resolve, reject) => {
+    socket.onerror = reject;
+    socket.onopen = () => resolve({
+      on: listener => listeners.push(listener),
+      send: (method, params, sessionId) => new Promise((done, fail) => {
+        const id = ++next;
+        pending.set(id, { resolve: done, reject: fail });
+        socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      }),
+      close: () => socket.close(),
+    });
+  });
+}
+
+const sampleScenario = structuredClone(demoSnapshot);
+sampleScenario.resources.push({ account: '111122223333', region: 'ap-northeast-1', id: 'events', name: 'events', type: 'table',
+  parentId: 'retail', catalogId: 'catalog', columns: [{ name: 'label', type: 'string' }, { name: 'n', type: 'int' }, { name: 'note', type: 'string' }] });
+sampleScenario.samples.events = [{ label: '', n: 123, note: 'NULL' }, { label: 'x', note: null }];
+
+// Auditor may SELECT orders only for requests from the sales department (an attribute in the request context).
+const contextScenario = structuredClone(demoSnapshot);
+contextScenario.grants.push({ id: 'g-auditor-sales', principalId: 'auditor', selector: { type: 'named', resourceId: 'orders' },
+  permissions: ['SELECT'], condition: { tags: { department: ['sales'] } } });
+const partialScenario = structuredClone(demoSnapshot);
+partialScenario.completeness.grants = 'partial';
+
+const server = await serveDist();
+const profile = await mkdtemp(join(tmpdir(), 'lf-sim-chrome-'));
+const chrome = spawn(await findChrome(), [
+  '--headless=new', '--use-mock-keychain', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+  '--disable-extensions', '--disable-sync', '--disable-background-networking', '--disable-component-update', '--lang=en-US',
+  '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', 'about:blank',
+], { stdio: ['ignore', 'ignore', 'pipe'] });
+const problems = [];
+let socket;
+try {
+  const endpoint = await new Promise((resolve, reject) => {
+    let output = '';
+    chrome.stderr.on('data', chunk => {
+      output += chunk;
+      const match = output.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (match) resolve(match[1]);
+    });
+    chrome.once('exit', code => reject(new Error(`Chrome exited (${code}): ${output}`)));
+  });
+  socket = await connect(endpoint);
+  const { targetId } = await socket.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await socket.send('Target.attachToTarget', { targetId, flatten: true });
+  const page = new Page(socket, sessionId);
+  socket.on(message => {
+    if (message.sessionId !== sessionId) return;
+    if (message.method === 'Runtime.exceptionThrown') problems.push('exception: ' + message.params.exceptionDetails.exception?.description);
+    if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
+      problems.push('console error: ' + message.params.args.map(arg => arg.value ?? arg.description).join(' '));
+    }
+    if (message.method === 'Log.entryAdded' && message.params.entry.level === 'error') problems.push('log error: ' + message.params.entry.text);
+  });
+  await page.send('Runtime.enable');
+  await page.send('Log.enable');
+  await page.send('Page.enable');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await page.send('Page.addScriptToEvaluateOnNewDocument', { source: pageHooks });
+  const fresh = async () => {
+    await page.send('Page.navigate', { url: server.site.href });
+    await page.waitFor(`!!__find('button', ${JSON.stringify(text('app.ask.go'))})`, 'the ask page');
+  };
+  const step = name => page.click(`__find('.msteps button', ${JSON.stringify(name)})`, `step "${name}"`);
+  const section = async (name, count) => {
+    await step('1 ' + text('app.step.scenario'));
+    await page.choose(text('app.scenario.sections'), `${text('app.section.' + name)} (${count})`);
+  };
+  const loadScenario = async scenario => {
+    await page.button(text('app.menu.label'));
+    await page.button(text('app.menu.editJson'));
+    const jsonBox = `__find('textarea[aria-label=${JSON.stringify(text('app.json.label'))}]')`;
+    await page.waitFor(`!!${jsonBox}`, 'the JSON dialog');
+    await page.eval(`__set(${jsonBox}, ${JSON.stringify(JSON.stringify(scenario))})`);
+    await page.button(text('app.json.apply'));
+    await page.idle();
+    await page.waitFor(`!${jsonBox}`, 'the JSON dialog to close');
+  };
+  const checks = {
+    // #5 P3-1: the Answer step opens only an answer that exists for the current scenario and question.
+    async answerStep() {
+      const answerStep = `__find('.msteps button', ${JSON.stringify('3 ' + text('app.step.answer'))})`;
+      assert.equal(await page.eval(`${answerStep}.disabled`), true, 'Answer step is disabled before any answer');
+      await page.button(text('app.ask.go'));
+      await page.waitFor(`!!document.getElementById('verdict-title')`, 'the answer');
+      assert.equal(await page.eval(`${answerStep}.disabled`), false, 'Answer step is enabled once the answer is ready');
+    },
+    // #5 P2-5: changing the identity drops the observation recorded for the previous request.
+    async observations() {
+      await page.button(text('app.kind.op'));
+      await page.button('▸ ' + text('app.ask.more'));
+      const requestJson = `__find('textarea').value`;
+      assert.match(await page.eval(requestJson), /"evidence"/);
+      await page.choose(text('app.slot.principal'), 'Auditor');
+      await page.waitFor(`!${requestJson}.includes('"evidence"')`, 'the observation to be dropped');
+      assert.match(await page.eval(requestJson), /"workgroupMode": "iam"/, 'other request parameters stay');
+    },
+    // #6 P3-4: Esc closes only the term help inside a drawer; focus returns to its button and the draft stays.
+    async termHelpEsc() {
+      await section('resources', demoSnapshot.resources.length);
+      await page.button(text('app.add.resource'));
+      const nameInput = `__input(${JSON.stringify(text('app.col.name'))})`;
+      await page.click(nameInput);
+      await page.send('Input.insertText', { text: 'synthetic_table' });
+      await page.waitFor(`${nameInput}?.value === 'synthetic_table'`, 'the typed name');
+      const help = `__find('button', ${JSON.stringify(text('app.term.what', { term: text('app.term.lfTag.name') }))})`;
+      await page.eval(`${help}.focus()`);
+      await page.key('Enter');
+      await page.waitFor(`!!__find('.term-pop')`, 'the term help');
+      await page.key('Tab');
+      assert.equal(await page.eval(`document.activeElement.textContent`), text('app.awsDocs'));
+      await page.key('Escape');
+      await page.waitFor(`!__find('.term-pop')`, 'the term help to close');
+      // Past the drawer's closing transition, so a drawer that is on its way out is not mistaken for an open one.
+      await new Promise(resolve => setTimeout(resolve, 600));
+      assert.equal(await page.eval(`${nameInput}?.value`), 'synthetic_table', 'the drawer and its draft stay');
+      assert.equal(await page.eval(`document.activeElement === ${help}`), true, 'focus returns to the help button');
+      await page.key('Escape');
+      await page.waitFor(`!${nameInput}`, 'the drawer to close');
+    },
+    // #5 P2-1 / #7 P2-1: a second delete waits for the first; both apply, and a reply for an outdated scenario is dropped.
+    async scenarioWrites() {
+      await section('grants', demoSnapshot.grants.length + demoSnapshot.filters.length);
+      const deleteButton = row => `document.querySelectorAll('.res-table tbody tr')[${row}]?.querySelector('button')`;
+      await page.eval('window.__check.delay = 400');
+      await page.click(deleteButton(0));
+      await page.click(deleteButton(1));
+      await page.idle();
+      await page.waitFor(`!${deleteButton(0)}.disabled`, 'deletes to be available again');
+      await page.click(deleteButton(0));
+      await page.idle();
+      assert.deepEqual((await page.exportedScenario()).grants.map(grant => grant.id), demoSnapshot.grants.slice(2).map(grant => grant.id),
+        'the first two grants are deleted and stay deleted');
+      await page.eval('window.__check.delay = 3000');
+      await page.click(deleteButton(0));
+      await page.button(text('app.menu.label'));
+      await page.button(text('app.menu.loadExample'));
+      await page.button(text('app.replace.confirm'));
+      await page.idle();
+      assert.deepEqual((await page.exportedScenario()).grants.map(grant => grant.id), demoSnapshot.grants.map(grant => grant.id),
+        'a reply for the replaced scenario is not applied');
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.write.stale'))})`), 'the dropped change is reported');
+    },
+    // #5 P2-3 / #7 P2-2: an existing data filter and the form's own column limit cannot be combined; the draft stays.
+    async filterWithColumns() {
+      await section('grants', demoSnapshot.grants.length + demoSnapshot.filters.length);
+      await page.button(text('app.add.grant'));
+      await page.choose(text('app.grant.resource'), 'retail.orders');
+      await page.button(text('app.grant.columnsInclude'));
+      await page.button(text('app.grant.rowsExisting'));
+      await page.choose(text('app.grant.filterPick'), 'us-totals');
+      const conflict = JSON.stringify(text('app.grant.issue.existingFilterColumns'));
+      await page.waitFor(`document.body.textContent.includes(${conflict})`, 'the conflict to be reported');
+      const add = `__find('.drawer-footer button', ${JSON.stringify(text('app.grant.add'))})`;
+      assert.equal(await page.eval(`${add}.disabled`), true, 'the grant cannot be added');
+      await page.button(text('app.grant.fix.allColumns'));
+      await page.waitFor(`!document.body.textContent.includes(${conflict})`, 'the conflict to be fixed');
+      assert.equal(await page.eval(`${add}.disabled`), false, 'the fixed draft can be added');
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.grant.filterScope', { columns: text('app.grant.scopeInclude', { columns: 'total' }), rows: "region = 'US'" }))})`),
+        'the columns and rows of the chosen filter are shown');
+    },
+    // #5 P2-4 / #7 P2-3: the source table view uses the identity from the result and keeps the request context.
+    async sourceContext() {
+      await loadScenario(contextScenario);
+      await page.button(text('app.kind.op'));
+      await page.button('▸ ' + text('app.ask.more'));
+      const request = JSON.parse(await page.eval(`__find('textarea').value`));
+      Object.assign(request.operation, { workgroupMode: 'iamPropagation', propagationPrincipalId: 'auditor' });
+      request.context = { attributes: { 'context.iam.department': 'sales' } };
+      await page.eval(`__set(__find('textarea'), ${JSON.stringify(JSON.stringify(request))})`);
+      await page.button(text('app.ask.go'));
+      await page.button(text('app.answer.tab.source', { table: 'retail.orders' }));
+      await page.waitFor(`document.getElementById('verdict-title')?.textContent === ${JSON.stringify(text('app.data.title.all'))}`,
+        'Auditor to see all of orders under the request context');
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceAsNote', { principal: 'Auditor' }))})`));
+    },
+    // #5 P2-10: every list item the calculation could not decide is listed with its evidence.
+    async unresolvedItems() {
+      await loadScenario(partialScenario);
+      await page.button(text('app.kind.op'));
+      await page.choose(text('app.slot.operation'), text('ui.ops.GetDatabases'));
+      await page.button(text('app.ask.go'));
+      await page.waitFor(`document.body.textContent.includes(${JSON.stringify(text('app.op.listUnresolvedTitle', { count: 2 }))})`, 'the undecided items');
+      assert.deepEqual(await page.eval(`[...document.querySelectorAll('.unresolved .mono')].map(item => item.textContent)`), ['retail', 'default']);
+      await page.button('retail');
+      await page.waitFor(`!!document.querySelector('.unresolved .evidence li')`, 'the evidence of an undecided item');
+    },
+    // At 360 px the page itself never scrolls sideways; wide tables scroll inside their own box.
+    async narrowLayout() {
+      for (const [name, count] of [['grants', demoSnapshot.grants.length + demoSnapshot.filters.length], ['resources', demoSnapshot.resources.length]]) {
+        await section(name, count);
+        const overflow = await page.eval('document.documentElement.scrollWidth - document.documentElement.clientWidth');
+        assert.ok(overflow <= 0, `no horizontal page overflow on ${name} at 360 px (${overflow} px)`);
+      }
+    },
+    // #5 P2-2 / #7 P2-4: saving samples keeps values that were not edited, and re-encodes only the edited cell.
+    async sampleFidelity() {
+      await loadScenario(sampleScenario);
+      await section('samples', 4);
+      await page.choose(text('app.col.table'), 'retail.events');
+      const cell = (row, column) => `__find('input[aria-label=${JSON.stringify(text('app.samples.cell', { row, column }))}]')`;
+      await page.waitFor(`!!${cell(2, 'note')}`, 'the sample rows');
+      await page.button(text('app.samples.save'));
+      await page.idle();
+      assert.deepEqual((await page.exportedScenario()).samples.events, sampleScenario.samples.events, 'saving unchanged keeps every value');
+      await page.eval(`__set(${cell(2, 'label')}, 'y')`);
+      await page.button(text('app.samples.save'));
+      await page.idle();
+      assert.deepEqual((await page.exportedScenario()).samples.events, [sampleScenario.samples.events[0], { label: 'y', note: null }],
+        'only the edited cell changes');
+    },
+  };
+  const failures = [];
+  const csp = [];
+  for (const [name, check] of Object.entries(checks)) {
+    await fresh();
+    try {
+      await check();
+      if (process.env.LF_SIM_SHOTS) {
+        const { data } = await page.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
+        await writeFile(join(process.env.LF_SIM_SHOTS, `${name}-360.png`), Buffer.from(data, 'base64'));
+      }
+      console.log('ok   ' + name);
+    } catch (error) {
+      failures.push(name);
+      console.log(`FAIL ${name}: ${error.message.split('\n')[0]}`);
+    }
+    csp.push(...await page.eval('window.__check.csp'));
+  }
+  console.log(`CSP violations: ${csp.length}${csp.length ? ' ' + JSON.stringify(csp) : ''}; errors: ${problems.length}${problems.length ? ' ' + JSON.stringify(problems) : ''}`);
+  assert.deepEqual(failures, [], 'every check passes');
+  assert.deepEqual(csp, [], 'no CSP violations');
+  assert.deepEqual(problems, [], 'no uncaught errors or console errors');
+  console.log('Browser check passed at 360 px through the React entry and the real worker.');
+} finally {
+  socket?.close();
+  chrome.kill();
+  await new Promise(resolve => chrome.exitCode !== null ? resolve() : chrome.once('exit', resolve));
+  server.close();
+  await rm(profile, { recursive: true, force: true });
+}
