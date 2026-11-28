@@ -10,7 +10,7 @@
 
 下方是可以复制给 JSON 读取工具的完整导出文件。模拟器的输入入口接收[快照](snapshot.md)和[操作请求](operations.md)。
 
-要在模拟器中生成这个结果，从快照示例保留 `schemaVersion` 和 `principals`，把 `resources` 和 `grants` 设为空数组并省略其他字段。应用后选择 `Analyst` 和「全部区域」，在「其它 API（JSON）」请求面板粘贴 `{"operation":{"type":"GetTable","targetId":"orders"},"context":{}}`，运行并导出。目标表未采集，操作结论为 `unknown`，步骤中的证据通过 JSON Pointer 指向操作级的同一条证据。
+要在模拟器中生成这个结果，从快照示例保留 `schemaVersion` 和 `principals`，把 `resources` 和 `grants` 设为空数组并省略其他字段。应用后选择 `Analyst` 和「全部区域」，将「操作」设为「其它 API（JSON）」。在请求面板清空「引用列」，把 `{"operation":{"type":"GetTable","targetId":"orders"},"context":{}}` 粘贴到「额外操作参数与上下文（JSON）」，运行并导出。目标表未采集，操作结论为 `unknown`，步骤中的证据通过 JSON Pointer 指向操作级的同一条证据。
 
 ```json
 {

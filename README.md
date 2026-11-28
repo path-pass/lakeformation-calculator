@@ -2,6 +2,8 @@
 
 [打开在线模拟器](https://lakeformation.pathpass.ai/)
 
+如需在本地使用，请在仓库根目录运行 `mise exec -- node scripts/smoke.mjs --serve`，然后在浏览器里打开命令打印的 URL。
+
 在浏览器里根据 AWS Data Catalog、LF-Tags 和授权快照，查看某个主体对库、表、列和行的权限、可转授范围、可见元数据和操作执行结论。结论附有规则编号、输入记录和依据。
 
 1. 用预载的合成示例运行 Athena 单表查询，查看 `orders.total` 如何只允许读取 US 行。

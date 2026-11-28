@@ -7,22 +7,25 @@ import { resultBlob } from '../site/result-export.mjs';
 import { simulate } from '../site/simulator.mjs';
 import { parseSnapshot } from '../site/snapshot.mjs';
 
-async function example(name) {
-  const doc = await readFile(new URL(`../docs/${name}.md`, import.meta.url), 'utf8');
+function guide(name) {
+  return readFile(new URL(`../docs/${name}.md`, import.meta.url), 'utf8');
+}
+
+function example(doc) {
   const block = doc.match(/^```json\n([\s\S]*?)\n```$/m);
-  assert.ok(block, `Missing JSON example in ${name}.md`);
+  assert.ok(block, 'Missing fenced JSON example');
   return block[1];
 }
 
 test('the documented snapshot imports and limits totals to US rows', async () => {
-  const snapshot = parseSnapshot(await example('snapshot'));
+  const snapshot = parseSnapshot(example(await guide('snapshot')));
   const result = simulate(snapshot, { principalId: 'analyst' });
   const { rows } = result.resources.find(item => item.resource.id === 'orders');
   assert.deepEqual(rows.samples.map(row => row.cells.total.status), ['allow', 'deny']);
 });
 
 test('the documented request runs with the demo and supplies Athena result evidence', async () => {
-  const request = parseJson(await example('operations'));
+  const request = parseJson(example(await guide('operations')));
   const { principalId, region, operation: { type, targetId, columns } } = demoQuery;
   const query = {
     principalId, region, context: request.context,
@@ -36,9 +39,14 @@ test('the documented request runs with the demo and supplies Athena result evide
 });
 
 test('the documented result matches the complete export, including its references', async () => {
-  const { schemaVersion, principals } = parseSnapshot(await example('snapshot'));
+  const { schemaVersion, principals } = parseSnapshot(example(await guide('snapshot')));
   const snapshot = parseSnapshot(JSON.stringify({ schemaVersion, principals, resources: [], grants: [] }));
-  const query = { principalId: 'analyst', context: {}, operation: { type: 'GetTable', targetId: 'orders' } };
+  const doc = await guide('result-export');
+  const request = doc.match(/` *(\{[^`\n]+\}) *`/);
+  assert.ok(request, 'Missing inline operation request');
+  assert.ok(doc.includes('清空「引用列」'), 'The guide must clear the demo’s prefilled referenced columns');
+  const { operation, context = {} } = parseJson(request[1]);
+  const query = { principalId: 'analyst', context, operation };
   const result = JSON.parse(await resultBlob(simulate(snapshot, query)).text());
-  assert.deepEqual(result, JSON.parse(await example('result-export')));
+  assert.deepEqual(result, JSON.parse(example(doc)));
 });
