@@ -44,7 +44,8 @@ test('the documented result matches the complete export, including its reference
   const doc = await guide('result-export');
   const request = doc.match(/` *(\{[^`\n]+\}) *`/);
   assert.ok(request, 'Missing inline operation request');
-  assert.ok(doc.includes('清空「引用列」'), 'The guide must clear the demo’s prefilled referenced columns');
+  // The redesigned UI has no referenced-columns slot for "Other API (JSON)", so nothing prefilled leaks into the request.
+  assert.ok(doc.includes('操作选「其它 API（JSON）」'), 'The guide must use the JSON-only operation, which has no prefilled referenced columns');
   const { operation, context = {} } = parseJson(request[1]);
   const query = { principalId: 'analyst', context, operation };
   const result = JSON.parse(await resultBlob(simulate(snapshot, query)).text());

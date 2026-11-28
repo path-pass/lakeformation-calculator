@@ -1,6 +1,6 @@
 # 结果导出格式
 
-`exportVersion: 1` 标识导出格式，`ruleVersion` 记录模拟规则版本，`schemaVersion` 记录输入快照格式版本。`query` 保存运行的请求，`resources` 保存资源结论，`operation` 保存操作结论和步骤。选择「查看 LF 有效权限」时，`operation` 为 `null`。
+`exportVersion: 1` 标识导出格式，`ruleVersion` 记录模拟规则版本，`schemaVersion` 记录输入场景格式版本。`query` 保存运行的请求，`resources` 保存资源结论，`operation` 保存操作结论和步骤。问「能看到哪些数据」或「有哪些权限」时，请求不带操作，`operation` 为 `null`。
 
 状态值为 `allow`、`deny`、`unknown`、`notApplicable`。权限的 `grantable.scopes` 保留各路径的状态、列和行条件、受让人范围及待检查的 IAM。证据用 `code` 和 `params` 表达原因，界面按所选语言显示。列默认继承 `lfTags`，`columnLfTags` 只记录该列显式覆盖的键。
 
@@ -8,9 +8,9 @@
 
 ## 完整示例
 
-下方是可以复制给 JSON 读取工具的完整导出文件。模拟器的输入入口接收[快照](snapshot.md)和[操作请求](operations.md)。
+下方是可以复制给 JSON 读取工具的完整导出文件。模拟器的输入入口接收[场景](snapshot.md)和[操作请求](operations.md)。
 
-要在模拟器中生成这个结果，从快照示例保留 `schemaVersion` 和 `principals`，把 `resources` 和 `grants` 设为空数组并省略其他字段。应用后选择 `Analyst` 和「全部区域」，将「操作」设为「其它 API（JSON）」。在请求面板清空「引用列」，把 `{"operation":{"type":"GetTable","targetId":"orders"},"context":{}}` 粘贴到「额外操作参数与上下文（JSON）」，运行并导出。目标表未采集，操作结论为 `unknown`，步骤中的证据通过 JSON Pointer 指向操作级的同一条证据。
+要在模拟器中生成这个结果，从场景示例保留 `schemaVersion` 和 `principals`，把 `resources` 和 `grants` 设为空数组并省略其他字段，用右上角 ⋯ 菜单的「以 JSON 编辑整个场景」应用。在提问页选「操作能否成功」，身份选 `Analyst`，操作选「其它 API（JSON）」，把 `{"operation":{"type":"GetTable","targetId":"orders"},"context":{}}` 粘贴到「更多请求参数（可选）」的请求 JSON，点「看结论」后用 ⋯ 菜单的「导出结论 JSON」导出。目标表未采集，操作结论为 `unknown`，步骤中的证据通过 JSON Pointer 指向操作级的同一条证据。
 
 ```json
 {
