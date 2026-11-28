@@ -79,6 +79,11 @@ export default {
     "The resource link target is missing or unresolved.",
     "リソースリンクの参照先が存在しないか、解決されていません。",
   ],
+  'operation.sourcePrincipalUnresolved': [
+    "无法确定读取源表的身份：请求没有给出 {field}，或它不是场景里的身份。",
+    "The identity that reads the source table cannot be determined: the request gives no {field}, or it is not an identity in the scenario.",
+    "ソーステーブルを読み取るアイデンティティを特定できません。リクエストに {field} がないか、シナリオ内のアイデンティティではありません。",
+  ],
   'operation.linkTargetResolved': [
     "已解析资源链接实际目标。",
     "The resource link target was resolved.",

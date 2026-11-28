@@ -4,7 +4,7 @@ import { demoSnapshot } from '../site/demo.mjs';
 import { DiagnosticError, msg } from '../site/diagnostics.mjs';
 import { useI18n } from './i18n.jsx';
 import { requestWork, issuesOf, download, applyGroup } from './work.js';
-import { buildRequest, clearMissing, defaultQuestion, questionProblems, resultKey } from './model/question.js';
+import { buildRequest, clearMissing, defaultQuestion, dropObservations, questionProblems, resultKey } from './model/question.js';
 import { createScenarioWriter } from './model/scenario-writes.js';
 import { TopBar } from './components/TopBar.jsx';
 import { AskPage } from './components/AskPage.jsx';
@@ -84,10 +84,10 @@ export function App({ locale, onLocale }) {
     stale,
   }), []); // eslint-disable-line react-hooks/exhaustive-deps
   /** Resolves to the applied snapshot, or undefined when the reply was dropped; validation errors reject. */
-  const writeScenario = useCallback(async make => {
+  const writeScenario = useCallback(async (make, apply) => {
     setWriting(true);
     try {
-      return await writer.write(make);
+      return await writer.write(make, apply);
     } catch (error) {
       if (error !== stale) throw error;
       setNotice({ issues: issuesOf(error) });
@@ -99,18 +99,34 @@ export function App({ locale, onLocale }) {
   /** Apply a patch, computed from the scenario the edit starts from, to some snapshot keys. */
   const writeGroup = useCallback((keys, patch) => writeScenario(snapshot => applyGroup(snapshot, keys, patch(snapshot))), [writeScenario]);
 
-  // A different scenario starts with empty selections where its ids do not exist; "deleted" is only for edits.
-  const loadSnapshot = (snapshot, label, nextPage = 'ask') => {
-    updateScenario(snapshot, label);
-    setQuestion(label === 'example' ? defaultQuestion() : previous => clearMissing(previous, snapshot));
-    setPage(nextPage);
+  /**
+   * Every replacement of the whole scenario (example, blank, file import, whole JSON) goes through here.
+   * `make` is the new snapshot, or a function that produces it through the worker: that one takes the write lock
+   * and applies only to the version it started from. A snapshot at hand applies at once, and a write still
+   * pending then ends as stale. The question always loses its observations, which belonged to the old scenario.
+   */
+  const replaceScenario = (make, { label, question, page: nextPage }) => {
+    const apply = snapshot => {
+      updateScenario(snapshot, label);
+      setQuestion(previous => question(previous, snapshot));
+      if (nextPage) setPage(nextPage);
+    };
+    if (typeof make !== 'function') {
+      writer.abandon();
+      setWriting(false);
+      apply(make);
+      return Promise.resolve(make);
+    }
+    return writeScenario(make, apply);
   };
+  // Another scenario keeps only the selections whose ids it has; "deleted" is only for edits.
+  const anotherScenario = (previous, snapshot) => clearMissing(previous, snapshot);
 
   const askReplace = action => (scenario.edited ? setReplace(() => action) : action());
 
   const menu = {
-    loadExample: () => askReplace(() => loadSnapshot(structuredClone(demoSnapshot), 'example')),
-    newBlank: () => askReplace(() => loadSnapshot(blankSnapshot(), 'blank')),
+    loadExample: () => askReplace(() => replaceScenario(structuredClone(demoSnapshot), { label: 'example', question: () => defaultQuestion(), page: 'ask' })),
+    newBlank: () => askReplace(() => replaceScenario(blankSnapshot(), { label: 'blank', question: anotherScenario, page: 'ask' })),
     importJson: () => askReplace(() => fileInput.current?.click()),
     editJson: () => setJsonOpen(true),
     exportScenario: () => download('lake-formation-scenario.json', new Blob([JSON.stringify(scenario.snapshot, null, 2) + '\n'], { type: 'application/json' })),
@@ -124,9 +140,7 @@ export function App({ locale, onLocale }) {
     if (!file) return;
     // The worker checks the size limit and validates the whole scenario.
     try {
-      const next = await requestWork('parse', { file });
-      loadSnapshot(next, file.name);
-      setNotice(undefined);
+      if (await replaceScenario(() => requestWork('parse', { file }), { label: file.name, question: anotherScenario, page: 'ask' })) setNotice(undefined);
     } catch (error) {
       setNotice({ issues: issuesOf(error) });
     }
@@ -155,7 +169,10 @@ export function App({ locale, onLocale }) {
         )}
       </main>
       <JsonModal opened={jsonOpen} snapshot={scenario.snapshot} onClose={() => setJsonOpen(false)} writing={writing}
-        onApply={async text => { if (await writeScenario(() => requestWork('parse', { text }))) setJsonOpen(false); }} />
+        onApply={async text => {
+          // An edited whole scenario keeps the selections (deleted ones show as deleted) but not the old observations.
+          if (await replaceScenario(() => requestWork('parse', { text }), { question: dropObservations })) setJsonOpen(false);
+        }} />
       <Modal opened={!!replace} onClose={() => setReplace(undefined)} title={t('app.replace.title')} lockScroll={false}>
         <Text>{t('app.replace.body')}</Text>
         <Group justify="flex-end" mt="md">

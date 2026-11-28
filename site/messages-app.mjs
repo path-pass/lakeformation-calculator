@@ -294,6 +294,7 @@ const entries = {
   'app.op.listTitle': ['列出的对象', 'Listed objects', '一覧のオブジェクト'],
   'app.op.listDenied': ['请求本身被拒绝，所以没有列表。', 'The request itself is denied, so there is no list.', 'リクエスト自体が拒否されるため、一覧はありません。'],
   'app.op.listEmpty': ['请求可以执行，没有可列出的对象。', 'The request is allowed and lists nothing.', 'リクエストは許可されますが、表示されるものはありません。'],
+  'app.op.listEmptyUnknown': ['无法确定请求能否执行，没有能确定列出的对象。', 'Whether the request is allowed cannot be determined, and nothing is certainly listed.', 'リクエストが許可されるか判定できず、確実に表示されるものはありません。'],
   'app.op.listUnresolvedTitle': ['无法确定的 {count} 项', '{count} items that could not be decided', '判定できない {count} 件'],
   'app.op.metadataTitle': ['返回的元数据', 'Returned metadata', '返されるメタデータ'],
   'app.op.metadataColumns': ['返回的列', 'Returned columns', '返される列'],

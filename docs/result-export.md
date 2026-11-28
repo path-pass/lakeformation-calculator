@@ -4,6 +4,8 @@
 
 状态值为 `allow`、`deny`、`unknown`、`notApplicable`。权限的 `grantable.scopes` 保留各路径的状态、列和行条件、受让人范围及待检查的 IAM。证据用 `code` 和 `params` 表达原因，界面按所选语言显示。列默认继承 `lfTags`，`columnLfTags` 只记录该列显式覆盖的键。
 
+每列的 `rows.columns[*]` 除 `status`、`predicate` 和 `evidence` 外还有 `rowRange`：`known` 表示可见的行已确定，`uncertain` 表示生效的路径里有无法确定的部分（例如授权未完整采集）。已撤销或被合并吸收的路径不计入。查询操作（`AthenaSelect`、`GlueSparkSelect`）的 `operation.sourcePrincipal` 记录读取源表时使用的身份：`id` 是身份 ID；无法确定时 `id` 为 `null`，`reason` 用 `code` 和 `params` 说明原因。`operation.targetId` 是跟随 Resource Link 后实际检查的对象。
+
 共享对象在第一次出现处保存，其他位置用 `null` 占位。顶层 `references` 用 JSON Pointer 把每个占位位置指向原对象。没有出现在 `references` 中的 `null` 是原值。
 
 ## 完整示例

@@ -1,10 +1,10 @@
 // Shapes an operation result: the overall status first, then the group-specific outputs.
 // Every status comes from the result; an empty list and a denied list request stay distinct.
-import { normalStatus, recordsOf, stepActors } from './evidence.js';
+import { normalStatus, stepActors } from './evidence.js';
 import { groupOf } from './question.js';
 import { tableView } from './table-view.js';
 
-const knownOutputs = ['metadata', 'items', 'unresolvedItems', 'vending', 'viewRange', 'credential', 'resultRead'];
+const knownOutputs = ['metadata', 'items', 'unresolvedItems', 'vending', 'viewRange', 'credential', 'resultRead', 'sourcePrincipal'];
 const internal = new Set(['status', 'steps', 'evidence', 'targetId', 'source', ...knownOutputs]);
 
 function stepView(step, snapshot) {
@@ -55,6 +55,8 @@ export function operationView(result, question, snapshot) {
       requestDenied: status === 'deny',
       items,
       unknown: items.filter(item => item.status === 'unknown').length,
+      // What an empty list says depends on the request's status: allowed and empty, or undetermined.
+      emptyCode: status === 'allow' ? 'app.op.listEmpty' : 'app.op.listEmptyUnknown',
       // Items the calculation could not decide, each with its own evidence.
       unresolved: (operation.unresolvedItems ?? []).map(entry),
     };
@@ -76,19 +78,21 @@ export function operationView(result, question, snapshot) {
 }
 
 /**
- * The request for the source table's data view of a query operation: the identity and table come from the
- * calculated source step and target, and the original request's context is kept. Null when the evidence
- * does not name exactly one identity.
+ * The request for the source table's data view of a query operation. The identity is the calculation's
+ * `sourcePrincipal` and the table its resolved `targetId`; the original request's context is kept.
+ * Null when the calculation names no identity, with its reason under `unresolved`.
  */
-export function sourceRequest(result, snapshot) {
+export function sourceRequest(result) {
   const operation = result?.operation;
-  const step = operation?.steps?.find(item => item.id === 'source');
-  if (!step || !operation.targetId) return null;
-  const principals = new Set((snapshot.principals ?? []).map(item => item.id));
-  const actors = [...new Set(recordsOf(step.evidence).filter(id => principals.has(id)))];
-  if (actors.length !== 1) return null;
+  const actor = operation?.sourcePrincipal?.id;
+  if (!actor || !operation.targetId) return null;
   const { operation: ignored, ...query } = result.query ?? {};
-  return { actor: actors[0], tableId: operation.targetId, query: { ...query, principalId: actors[0] } };
+  return { actor, tableId: operation.targetId, query: { ...query, principalId: actor } };
+}
+
+/** Why the calculation could not name the identity that reads the source table, if it says so. */
+export function sourceUnresolved(result) {
+  return result?.operation?.sourcePrincipal?.reason;
 }
 
 /** The headline message code for an operation answer, covering allow, deny and unknown for every group. */

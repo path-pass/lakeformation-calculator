@@ -1,6 +1,7 @@
 // The three kinds of questions, the operation groups and their sentence slots, and how a question
 // becomes the query the existing simulator accepts. Extra parameters still travel as request JSON.
 import { DiagnosticError, msg, parseJson } from '../../site/diagnostics.mjs';
+import { linkTarget } from '../../site/resource-facts.mjs';
 
 export const kinds = ['data', 'perms', 'op'];
 
@@ -185,7 +186,8 @@ export function buildRequest(question, snapshot) {
 
 function slotKeys(spec) {
   return [
-    ...(spec.target ? ['targetId'] : []), ...(spec.columns ? ['columns'] : []), ...(spec.path ? ['path'] : []),
+    // targetIds is the batch form the calculation reads before targetId, so a single-target slot removes it too.
+    ...(spec.target ? ['targetId', 'targetIds'] : []), ...(spec.columns ? ['columns'] : []), ...(spec.path ? ['path'] : []),
     ...(spec.shareType ? ['resourceShareType', 'catalogId'] : []),
   ];
 }
@@ -200,7 +202,12 @@ export function withoutObservations(text) {
 }
 
 const scopeFields = [question => question.principalId, question => question.op.targetId, question => JSON.stringify(question.op.columns ?? []),
-  question => question.op.path];
+  question => question.op.path, question => question.op.shareType];
+
+/** The question without observed evidence, for a scenario it was not recorded in. */
+export function dropObservations(question) {
+  return { ...question, op: { ...question.op, requestJson: withoutObservations(question.op.requestJson) } };
+}
 
 /**
  * A question after an edit of its slots. As in the earlier interface, observations are dropped when a selector
@@ -214,6 +221,16 @@ export function reviseQuestion(previous, next) {
     return { ...next, op: { ...next.op, requestJson: withoutObservations(next.op.requestJson) } };
   }
   return next;
+}
+
+/**
+ * Column names a query can reference on its target. A table link has no columns of its own: the names come from
+ * the table it points to, resolved as the calculation follows links.
+ */
+export function targetColumns(snapshot, targetId) {
+  const target = (snapshot.resources ?? []).find(item => item.id === targetId);
+  const table = target?.type === 'tableLink' ? linkTarget(snapshot, target) : target;
+  return (table?.columns ?? []).map(column => column.name);
 }
 
 /** The key a result belongs to: a result is shown only while both scenario version and question match. */
@@ -230,7 +247,6 @@ export function clearMissing(question, snapshot) {
     principalId: keep('principals', question.principalId),
     tableId: keep('resources', question.tableId),
     databaseId: keep('resources', question.databaseId),
-    op: { ...question.op, targetId: keep('resources', question.op.targetId), proposedGrant: undefined,
-      requestJson: withoutObservations(question.op.requestJson) },
+    op: { ...dropObservations(question).op, targetId: keep('resources', question.op.targetId), proposedGrant: undefined },
   };
 }

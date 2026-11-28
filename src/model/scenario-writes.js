@@ -1,27 +1,29 @@
 // Scenario changes are validated by the worker before they apply. A change applies only to the scenario
 // version it was made from, and only one change is pending at a time, so a late reply never overwrites
-// edits made in between.
+// edits or replacements made in between.
 
 /**
- * `current()` returns the scenario `{ snapshot, version }`; `commit(snapshot, options)` applies a validated one.
- * `write(make, options)` runs `make(snapshot)` (usually a worker request) and commits its result.
+ * `current()` returns the scenario `{ snapshot, version }`; `commit(snapshot)` applies a validated one.
+ * `write(make, apply = commit)` runs `make(snapshot)` (usually a worker request) and applies its result.
  * It rejects with `pending` while another write runs, and with `stale` when the scenario changed meanwhile.
+ * `abandon()` releases the lock for a replacement that does not wait: the pending write then ends as stale.
  */
 export function createScenarioWriter({ current, commit, stale, pending }) {
-  let running = false;
+  let running;
   return {
-    pending: () => running,
-    async write(make, options) {
+    pending: () => running !== undefined,
+    abandon() { running = undefined; },
+    async write(make, apply = commit) {
       if (running) throw pending;
-      running = true;
+      const token = running = {};
       const base = current();
       try {
         const next = await make(base.snapshot);
         if (current().version !== base.version) throw stale;
-        commit(next, options);
+        apply(next);
         return next;
       } finally {
-        running = false;
+        if (running === token) running = undefined;
       }
     },
   };

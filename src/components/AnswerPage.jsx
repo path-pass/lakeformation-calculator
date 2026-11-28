@@ -6,7 +6,7 @@ import { useI18n } from '../i18n.jsx';
 import { requestWork, issuesOf } from '../work.js';
 import { tableView } from '../model/table-view.js';
 import { overview } from '../model/overview.js';
-import { operationView, headlineCode, sourceRequest } from '../model/operation-view.js';
+import { operationView, headlineCode, sourceRequest, sourceUnresolved } from '../model/operation-view.js';
 import { operationSpec } from '../model/question.js';
 import { Dot, EvidenceList, Issues, StatusBadge, StatusMark, Term, principalLabel, resourceLabel } from './common.jsx';
 
@@ -54,8 +54,8 @@ export function AnswerPage({ scenario, question, setQuestion, answer, onRetry, o
   const ov = useMemo(() => result && overview(result, snapshot), [result, snapshot]);
   const spec = operationSpec[question.op.type] ?? operationSpec.custom;
   // The source table, and the identity the operation read it as, come from the calculated result.
-  const source = useMemo(() => result && question.kind === 'op' && spec.columns ? sourceRequest(result, snapshot) : null,
-    [result, question.kind, spec.columns, snapshot]);
+  const source = useMemo(() => result && question.kind === 'op' && spec.columns ? sourceRequest(result) : null,
+    [result, question.kind, spec.columns]);
   const hasSource = !!source;
 
   const copy = async () => {
@@ -345,7 +345,7 @@ function StepRow({ step, snapshot, open }) {
 }
 
 function OperationAnswer({ result, question, snapshot, source, onSource }) {
-  const { t } = useI18n();
+  const { t, tm } = useI18n();
   const view = operationView(result, question, snapshot);
   if (!view) return null;
   const target = view.targetId ?? question.op.targetId;
@@ -380,7 +380,7 @@ function OperationAnswer({ result, question, snapshot, source, onSource }) {
         </div>
       )}
       {question.kind === 'op' && operationSpec[question.op.type]?.columns && !source && (
-        <Text size="sm" c="dimmed" mt="md">{t('app.op.sourceActorUnknown')}</Text>
+        <Text size="sm" c="dimmed" mt="md">{t('app.op.sourceActorUnknown')}{sourceUnresolved(result) && <> {tm(sourceUnresolved(result))}</>}</Text>
       )}
       {view.list && (
         <div className="outbox">
@@ -389,7 +389,7 @@ function OperationAnswer({ result, question, snapshot, source, onSource }) {
             <Table verticalSpacing={6}><Table.Tbody>{view.list.items.map(item => (
               <Table.Tr key={item.id}><Table.Td>{item.name}</Table.Td><Table.Td><StatusBadge status={item.status} /></Table.Td></Table.Tr>
             ))}</Table.Tbody></Table>
-          ) : <Text c="dimmed">{t('app.op.listEmpty')}</Text>}
+          ) : <Text c="dimmed">{t(view.list.emptyCode)}</Text>}
           {view.list.unresolved.length > 0 && <UnresolvedItems items={view.list.unresolved} />}
         </div>
       )}

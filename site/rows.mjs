@@ -886,19 +886,25 @@ function scopeCompleteness(snapshot, name, resource, account) {
   return valueAt(value, resource.id) ?? valueAt(value, resource.catalogId) ?? valueAt(value, account) ?? valueAt(value, resource.account);
 }
 
+// `uncertain` marks a range with a part whose rows cannot be determined at all (an unknown path or an
+// unusable condition). It counts only parts that survive the combination, so an absorbed part never adds it.
 function knownRange(status, evidence = [], text = { allow: 'TRUE', deny: 'FALSE', unknown: '?' }[status]) {
-  return { text, evidence, fixed: status === 'allow' ? 'TRUE' : status === 'deny' ? 'FALSE' : undefined, evaluate: () => decision(status, evidence) };
+  return {
+    text, evidence, fixed: status === 'allow' ? 'TRUE' : status === 'deny' ? 'FALSE' : undefined,
+    uncertain: status !== 'allow' && status !== 'deny', evaluate: () => decision(status, evidence),
+  };
 }
 
 function ranges(operator, parts) {
   if (parts.length === 1) return parts[0];
   const neutral = operator === 'AND' ? 'TRUE' : 'FALSE';
   const absorbing = operator === 'AND' ? 'FALSE' : 'TRUE';
-  const literals = [...new Set(parts.filter(part => part.fixed !== neutral).map(part => part.text))];
+  const live = parts.filter(part => part.fixed !== neutral);
+  const literals = [...new Set(live.map(part => part.text))];
   const fixed = parts.some(part => part.fixed === absorbing) ? absorbing : !literals.length ? neutral : undefined;
   const text = fixed ?? (literals.length > 1 ? literals.map(value => `(${value})`).join(` ${operator} `) : literals[0] ?? neutral);
   return {
-    text, fixed,
+    text, fixed, uncertain: fixed === undefined && live.some(part => part.uncertain),
     evidence: uniqueEvidence(parts.flatMap(part => part.evidence)),
     evaluate: (row, options) => combine(operator, parts.map(part => part.evaluate(row, options))),
   };
@@ -908,6 +914,8 @@ function predicateRange(text, resource, mode, extra, recordId) {
   const compiled = compilePredicate(text, resource, mode, recordId);
   return {
     text,
+    // A condition that cannot be used is undetermined for every row; a usable one is a known range.
+    uncertain: compiled.status !== 'allow',
     evidence: [...extra, ...compiled.evidence],
     evaluate(row, options) {
       const matching = Array.isArray(options.predicateResults) ? options.predicateResults.filter(record =>
@@ -1091,6 +1099,7 @@ function mixCrossAccount(dcf, rls, resource) {
   const evidenceList = uniqueEvidence([note, ...dcf.evidence, ...rls.evidence]);
   return {
     text: `DCF (${dcf.text}) / RLS (${rls.text})`,
+    uncertain: dcf.fixed === undefined || dcf.fixed !== rls.fixed,
     evidence: evidenceList,
     evaluate(row, options) {
       const a = dcf.evaluate(row, options);
@@ -1149,7 +1158,8 @@ export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = 
     const status = combine('OR', paths.length ? [...paths, missing] : [missing]).status;
     const unknown = missing.status === 'unknown' ? [knownRange('unknown', missing.evidence)] : [];
     const range = ranges('OR', [...paths.map(path => path.range), ...unknown, ...(!paths.length && !unknown.length ? [knownRange('deny', missing.evidence)] : [])]);
-    return [column.name, { status, predicate: range.text, evidence: range.evidence }, range];
+    // rowRange: whether the rows this column is visible on are known, or partly undetermined.
+    return [column.name, { status, predicate: range.text, evidence: range.evidence, rowRange: range.uncertain ? 'uncertain' : 'known' }, range];
   });
   const samples = (valueAt(snapshot.samples, resource.id) ?? []).map((row, index) => ({
     index,

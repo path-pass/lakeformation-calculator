@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Alert, Button, Group, MultiSelect, SegmentedControl, Select, Text, Textarea, TextInput, UnstyledButton } from '@mantine/core';
 import { useI18n } from '../i18n.jsx';
-import { defaultQuestion, operationGroups, operationSpec, reviseQuestion, shareTypes } from '../model/question.js';
+import { defaultQuestion, operationGroups, operationSpec, reviseQuestion, shareTypes, targetColumns } from '../model/question.js';
+import { savedProposalDraft } from '../model/grant-form.js';
 import { Issues, resourceLabel, principalLabel } from './common.jsx';
 import { issuesOf } from '../work.js';
 import { GrantDrawer } from './GrantDrawer.jsx';
@@ -99,10 +100,9 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
       ...resourceOptions(snapshot, spec.target, t, has)], question.op.targetId, problemOf('target'), t),
     value: question.op.targetId ?? '', onChange: value => setOp({ targetId: value ?? '', columns: [] }),
   });
-  const targetColumns = ((snapshot.resources ?? []).find(item => item.id === question.op.targetId)?.columns ?? []).map(column => column.name);
   const columnsSlot = spec.columns && (
     <MultiSelect className="slot slot-multi" aria-label={t('app.slot.columns')} placeholder={t('app.slot.choose.columns')}
-      data={targetColumns} value={question.op.columns ?? []} onChange={value => setOp({ columns: value })} clearable={false}
+      data={targetColumns(snapshot, question.op.targetId)} value={question.op.columns ?? []} onChange={value => setOp({ columns: value })} clearable={false}
       comboboxProps={{ width: 'max-content', position: 'bottom-start' }} />
   );
   const pathSlot = spec.path && (
@@ -207,7 +207,12 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
           <Group gap="xs" mt="xs" wrap="wrap">
             {examples.map(example => (
               <Button key={example.label} variant="default" radius="xl" size="compact-md" className="chip"
-                onClick={() => setQuestion(previous => ({ ...previous, ...example.question, op: example.question.kind === 'op' ? defaultQuestion().op : previous.op }))}>
+                onClick={() => setQuestion(previous => {
+                  // A shortcut is a slot edit too: observations of the previous request go. The Athena shortcut
+                  // brings the example's own request, whose observation belongs to the unedited example scenario.
+                  const revised = reviseQuestion(previous, { ...previous, ...example.question });
+                  return example.question.kind === 'op' ? { ...revised, op: defaultQuestion().op } : revised;
+                })}>
                 {example.label}
               </Button>
             ))}
@@ -227,7 +232,7 @@ export function AskPage({ scenario, question, setQuestion, problems, onAnswer, o
               filters: [...(current.filters ?? []), ...(records.filter ? [records.filter] : [])],
             }));
             if (!applied) return;
-            const savedDraft = records.filter ? { ...draft, rowsMode: 'existing', filterId: records.filter.id } : draft;
+            const savedDraft = records.filter ? savedProposalDraft(draft, records.filter) : draft;
             setOp({ proposedGrant: { draft: savedDraft, records: { grant: records.grant } } });
             setGrantOpen(false);
             setSaveIssues(undefined);

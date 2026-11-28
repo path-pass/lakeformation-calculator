@@ -181,6 +181,14 @@ export function draftRecords(draft, snapshot) {
   return { grant, filter };
 }
 
+/**
+ * The draft after its new row condition was saved to the scenario as `filter`: it now uses that existing filter,
+ * which carries the columns too, so the draft keeps no column limit of its own.
+ */
+export function savedProposalDraft(draft, filter) {
+  return { ...draft, rowsMode: 'existing', filterId: filter.id, predicate: '', columnsMode: 'all', columns: [] };
+}
+
 /** Whether an existing grant record round-trips through the form; others stay JSON-only. */
 export function formEditable(grant) {
   const extraKeys = Object.keys(grant).filter(key => !['id', 'principalId', 'selector', 'permissions', 'grantable', 'columns', 'filterId'].includes(key));

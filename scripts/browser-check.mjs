@@ -328,8 +328,136 @@ try {
       await page.button(text('app.ask.go'));
       await page.waitFor(`document.body.textContent.includes(${JSON.stringify(text('app.op.listUnresolvedTitle', { count: 2 }))})`, 'the undecided items');
       assert.deepEqual(await page.eval(`[...document.querySelectorAll('.unresolved .mono')].map(item => item.textContent)`), ['retail', 'default']);
+      // u113#5 P3-2: an undetermined request never reads as allowed.
+      assert.equal(await page.eval(`document.querySelector('.outbox').textContent.includes(${JSON.stringify(text('app.op.listEmpty'))})`), false);
+      assert.ok(await page.eval(`document.querySelector('.outbox').textContent.includes(${JSON.stringify(text('app.op.listEmptyUnknown'))})`));
       await page.button('retail');
       await page.waitFor(`!!document.querySelector('.unresolved .evidence li')`, 'the evidence of an undecided item');
+    },
+    // u113#5 P2-1 / #6 P2-1 / #7 P2-1: a file import still being parsed never replaces a scenario chosen later.
+    async importAfterReplacement() {
+      const importFile = name => page.eval(`(() => {
+        const input = document.querySelector('input[type=file]');
+        const data = new DataTransfer();
+        data.items.add(new File([${JSON.stringify(JSON.stringify(sampleScenario))}], ${JSON.stringify(name)}, { type: 'application/json' }));
+        input.files = data.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await importFile('synthetic-import.json');
+      await page.idle();
+      assert.ok((await page.exportedScenario()).resources.some(item => item.id === 'events'), 'a normal import loads the file');
+      await fresh();
+      await page.eval('window.__check.delay = 3500');
+      await importFile('late-import.json');
+      await page.waitFor('window.__check.pending === 1', 'the import request');
+      await page.button(text('app.menu.label'));
+      await page.button(text('app.menu.newBlank'));
+      await page.waitFor(`document.body.textContent.includes(${JSON.stringify(text('app.ask.emptyTitle'))})`, 'the blank scenario');
+      assert.equal(await page.eval('window.__check.pending'), 1, 'the import is still pending');
+      await page.idle();
+      const exported = await page.exportedScenario();
+      assert.deepEqual([exported.resources.length, exported.grants.length], [0, 0], 'the late import does not replace the blank scenario');
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.write.stale'))})`), 'the dropped import is reported');
+    },
+    // u113#6 P3-1: the term help closes when focus moves on, so Esc in the next field is the drawer's again.
+    async termHelpTabPastLink() {
+      await section('resources', demoSnapshot.resources.length);
+      await page.button(text('app.add.resource'));
+      const nameInput = `__input(${JSON.stringify(text('app.col.name'))})`;
+      await page.click(nameInput);
+      await page.send('Input.insertText', { text: 'synthetic_table' });
+      await page.waitFor(`${nameInput}?.value === 'synthetic_table'`, 'the typed name');
+      const help = `__find('button', ${JSON.stringify(text('app.term.what', { term: text('app.term.lfTag.name') }))})`;
+      await page.eval(`${help}.focus()`);
+      await page.key('Enter');
+      await page.waitFor(`!!__find('.term-pop')`, 'the term help');
+      await page.key('Tab');
+      assert.equal(await page.eval(`document.activeElement.textContent`), text('app.awsDocs'));
+      await page.key('Tab');
+      await page.waitFor(`!__find('.term-pop')`, 'the term help to close when focus leaves it');
+      assert.equal(await page.eval(`${nameInput}?.value`), 'synthetic_table', 'the drawer and its draft stay');
+    },
+    // u113#5 P2-2: the shortcuts are slot edits too; changing the identity drops the old observation.
+    async shortcutDropsObservation() {
+      await page.button(text('app.kind.op'));
+      const edit = '▸ ' + text('app.ask.more');
+      await page.button(edit);
+      const request = JSON.parse(await page.eval("__find('textarea').value"));
+      request.operation.evidence.resultConfiguration.id = 'old-analyst-observation';
+      await page.eval(`__set(__find('textarea'), ${JSON.stringify(JSON.stringify(request))})`);
+      await page.button(text('app.ask.example.auditor'));
+      assert.equal(await page.eval(`__find('input[aria-label="${text('app.slot.principal')}"]').value`), 'Auditor');
+      await page.button(text('app.kind.op'));
+      if (!await page.eval(`!!__find('textarea')`)) await page.button(edit);
+      assert.doesNotMatch(await page.eval(`__find('textarea').value`), /old-analyst-observation/);
+    },
+    // u113#5 P2-2 / #6 P2-2: applying a whole scenario as JSON drops observations of the old one.
+    async wholeJsonDropsObservation() {
+      await page.button(text('app.kind.op'));
+      await page.button('▸ ' + text('app.ask.more'));
+      assert.match(await page.eval("__find('textarea').value"), /demo-managed-results/);
+      const scenario = structuredClone(demoSnapshot);
+      Object.assign(scenario.principals.find(item => item.id === 'analyst'), { name: 'Replacement analyst', arn: 'arn:aws:iam::111122223333:role/ReplacementAnalyst' });
+      await loadScenario(scenario);
+      const request = await page.eval(`__input(${JSON.stringify(text('app.ask.moreJson'))}).value`);
+      assert.doesNotMatch(request, /demo-managed-results/);
+      assert.match(request, /"workgroupMode": "iam"/, 'other request parameters stay');
+    },
+    // u113#5 P2-3 / #7 P2-2: a grant through the caller's group keeps the source table view.
+    async groupGrantSourceView() {
+      const scenario = structuredClone(demoSnapshot);
+      scenario.principals.push({ account: '111122223333', id: 'analysts-group', type: 'group' });
+      scenario.principals.find(item => item.id === 'analyst').groups = ['analysts-group'];
+      scenario.grants.find(grant => grant.id === 'g-orders-id').principalId = 'analysts-group';
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await page.button(text('app.ask.go'));
+      await page.waitFor("!!document.getElementById('op-title')", 'the Athena answer');
+      await page.button(text('app.answer.tab.source', { table: 'retail.orders' }));
+      await page.waitFor(`!!document.getElementById('verdict-title')`, 'the source table view');
+      assert.ok(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.op.sourceAsNote', { principal: 'RetailAnalyst' }))})`));
+    },
+    // u113#5 P2-4: a query on a table link offers the linked table's columns.
+    async tableLinkColumns() {
+      const scenario = structuredClone(demoSnapshot);
+      scenario.resources.push({ account: '111122223333', region: 'ap-northeast-1', id: 'orders-link', name: 'orders_link', type: 'tableLink', parentId: 'default', targetId: 'orders' });
+      await loadScenario(scenario);
+      await page.button(text('app.kind.op'));
+      await page.choose(text('app.slot.target'), 'orders_link');
+      await page.click(`__find('input[aria-label="${text('app.slot.columns')}"]')`);
+      await page.waitFor("!!__option('customer_email')", 'the linked table columns');
+    },
+    // u113#5 P3-1: a proposed grant saved with its new row condition reopens without a conflict and can be used.
+    async savedProposalReopens() {
+      await page.button(text('app.kind.op'));
+      await page.choose(text('app.slot.operation'), text('ui.ops.GrantPermissions'));
+      await page.button(text('app.slot.choose.proposedGrant'));
+      await page.choose(text('app.grant.recipient'), 'Auditor');
+      await page.choose(text('app.grant.resource'), 'retail.orders');
+      await page.button(text('app.grant.columnsInclude'));
+      await page.choose(text('app.grant.columnsPick'), 'id');
+      await page.key('Tab'); // Leaves the column picker, whose list stays open while it has focus.
+      await page.button(text('app.grant.rowsFilter'));
+      await page.waitFor(`!!__find('textarea[aria-label="${text('app.grant.predicate')}"]')`, 'the condition field');
+      await page.eval(`__set(__find('textarea[aria-label="${text('app.grant.predicate')}"]'), "region = 'US'")`);
+      await page.button(text('app.grant.saveToScenario'));
+      await page.idle();
+      const trigger = "__find('.slot-button')";
+      await page.waitFor(`${trigger}?.textContent.includes('SELECT') && !__find('.drawer-footer')`, 'the saved proposal');
+      await page.click(trigger);
+      await page.waitFor(`document.body.textContent.includes(${JSON.stringify(text('app.grant.filterScope', { columns: text('app.grant.scopeInclude', { columns: 'id' }), rows: "region = 'US'" }))})`, 'the saved filter');
+      assert.equal(await page.eval(`document.body.textContent.includes(${JSON.stringify(text('app.grant.issue.existingFilterColumns'))})`), false, 'no column conflict');
+      assert.equal(await page.eval(`__find('.drawer-footer button', ${JSON.stringify(text('app.grant.usePropose'))}).disabled`), false, 'the proposal can be used');
+    },
+    // u113#7 P3-1: a revoked grant with an undetermined condition leaves a known row range known.
+    async revokedGrantRange() {
+      const scenario = structuredClone(demoSnapshot);
+      scenario.grants.push({ id: 'g-revoked', principalId: 'analyst', selector: { type: 'named', resourceId: 'orders' }, permissions: ['SELECT'],
+        columns: { include: ['total'] }, condition: { status: 'unknown' }, revoked: true });
+      await loadScenario(scenario);
+      await page.button(text('app.ask.go'));
+      await page.waitFor(`!!document.getElementById('verdict-title')`, 'the answer');
+      assert.equal(await page.eval("document.getElementById('verdict-title').textContent"), text('app.data.title.partial'));
     },
     // At 360 px the page itself never scrolls sideways; wide tables scroll inside their own box.
     async narrowLayout() {
