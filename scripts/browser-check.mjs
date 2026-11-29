@@ -169,12 +169,14 @@ const partialScenario = structuredClone(demoSnapshot);
 partialScenario.completeness.grants = 'partial';
 
 const server = await serveDist();
+const chromePath = await findChrome();
 const profile = await mkdtemp(join(tmpdir(), 'lf-sim-chrome-'));
-const chrome = spawn(await findChrome(), [
+const chrome = spawn(chromePath, [
   '--headless=new', '--use-mock-keychain', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
   '--disable-extensions', '--disable-sync', '--disable-background-networking', '--disable-component-update', '--lang=en-US',
   '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
+const chromeClosed = new Promise(resolve => chrome.once('close', resolve));
 const problems = [];
 let socket;
 try {
@@ -186,6 +188,7 @@ try {
       if (match) resolve(match[1]);
     });
     chrome.once('exit', code => reject(new Error(`Chrome exited (${code}): ${output}`)));
+    chrome.once('error', reject);
   });
   socket = await connect(endpoint);
   const { targetId } = await socket.send('Target.createTarget', { url: 'about:blank' });
@@ -760,9 +763,21 @@ try {
   assert.deepEqual(problems, [], 'no uncaught errors or console errors');
   console.log('Browser check passed at 360 px through the React entry and the real worker.');
 } finally {
+  const forceClose = setTimeout(() => {
+    chrome.kill('SIGKILL');
+    chrome.stderr.destroy();
+  }, 5000);
+  if (socket) {
+    // Chrome may disconnect before replying. Wait for the child process and its stderr to close.
+    void socket.send('Browser.close').catch(() => chrome.kill());
+  } else {
+    chrome.kill();
+  }
+  await chromeClosed;
+  clearTimeout(forceClose);
   socket?.close();
-  chrome.kill();
-  await new Promise(resolve => chrome.exitCode !== null ? resolve() : chrome.once('exit', resolve));
   server.close();
-  await rm(profile, { recursive: true, force: true });
+  await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(error => {
+    console.warn('Warning: could not remove temporary Chrome profile:', error.message);
+  });
 }
