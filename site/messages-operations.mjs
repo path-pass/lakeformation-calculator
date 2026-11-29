@@ -6,18 +6,18 @@ export default {
   ],
   'operation.requestObjectMissing': [
     "未采集该请求实际使用的对象。",
-    "The object used by this request is missing from the snapshot.",
-    "リクエストで使用するオブジェクトがスナップショットにありません。",
+    "The object used by this request is missing from the scenario.",
+    "リクエストで使用するオブジェクトがシナリオにありません。",
   ],
   'operation.requestEvidenceConflict': [
-    "请求证据与快照中的已知事实冲突。",
-    "Request evidence conflicts with a known snapshot fact.",
-    "リクエストの証拠がスナップショットの既知の情報と矛盾しています。",
+    "请求证据与场景中的已知事实冲突。",
+    "Request evidence conflicts with a known scenario fact.",
+    "リクエストの証拠がシナリオの既知の情報と矛盾しています。",
   ],
   'operation.iamIdentityOrResourceMissing': [
     "缺少可用于此 IAM 检查的身份或资源 ARN，或 ARN 超过长度限制。",
-    "This IAM check lacks a principal or resource ARN, or the ARN exceeds the length limit.",
-    "この IAM チェックに必要な主体またはリソース ARN が不明か、ARN が長さの上限を超えています。",
+    "This IAM check lacks an identity or resource ARN, or the ARN exceeds the length limit.",
+    "この IAM チェックに必要なアイデンティティまたはリソース ARN が不明か、ARN が長さの上限を超えています。",
   ],
   'operation.metadataRemoved': [
     "Glue 元数据对象或其祖先已删除。",
@@ -65,9 +65,9 @@ export default {
     "この Glue 削除操作の対象となる下位オブジェクトの全範囲を確認できません。",
   ],
   'operation.samlLinkUnsupported': [
-    "SAML 主体不支持调用资源链接。",
-    "SAML principals cannot use resource links.",
-    "SAML 主体はリソースリンクを使用できません。",
+    "SAML 身份不支持调用资源链接。",
+    "SAML identities cannot use resource links.",
+    "SAML アイデンティティはリソースリンクを使用できません。",
   ],
   'operation.linkHopLimit': [
     "资源链接最多跟随一跳。",
@@ -78,6 +78,11 @@ export default {
     "资源链接目标不存在或未解析。",
     "The resource link target is missing or unresolved.",
     "リソースリンクの参照先が存在しないか、解決されていません。",
+  ],
+  'operation.sourcePrincipalUnresolved': [
+    "无法确定读取源表的身份：请求没有给出 {field}，或它不是场景里的身份。",
+    "The identity that reads the source table cannot be determined: the request gives no {field}, or it is not an identity in the scenario.",
+    "ソーステーブルを読み取るアイデンティティを特定できません。リクエストに {field} がないか、シナリオ内のアイデンティティではありません。",
   ],
   'operation.linkTargetResolved': [
     "已解析资源链接实际目标。",
@@ -282,12 +287,12 @@ export default {
   'operation.directS3FiltersUnconfirmed': [
     "执行身份直连 S3，无法由 LF 元数据据此确认行列过滤生效。",
     "The execution identity accesses S3 directly. Lake Formation metadata cannot establish whether row and column filters are applied.",
-    "実行主体は S3 に直接アクセスします。Lake Formation メタデータからは行および列のフィルターが適用されるか確認できません。",
+    "実行アイデンティティは S3 に直接アクセスします。Lake Formation メタデータからは行および列のフィルターが適用されるか確認できません。",
   ],
   'operation.sourceStoragePathUnknown': [
     "未确认源数据实际使用注册角色或执行身份。",
     "It is unconfirmed whether source data is accessed by the registration role or by the execution identity.",
-    "ソースデータへのアクセスに登録ロールと実行主体のどちらが使われるか確認できません。",
+    "ソースデータへのアクセスに登録ロールと実行アイデンティティのどちらが使われるか確認できません。",
   ],
   'operation.athenaFilterVersion': [
     "检查 Athena 版本能否执行适用的行或单元格过滤。",

@@ -804,6 +804,33 @@ function compileTree(node, mode, expected) {
   }
 }
 
+// What a condition needs besides the row itself. `observation`: constructs the evaluator never computes, so each
+// row needs an observation from the request (context.predicateResults). `today` and `attributes`: request-level
+// facts (the request time, dynamic attributes) that decide the rows for every sample alike.
+function predicateNeeds(tree) {
+  const needs = { observation: false, today: false, attributes: new Set() };
+  (function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.kind === 'subquery') needs.observation = true;
+    if (node.kind === 'function' && (['MIN', 'MAX', 'EXTRACT', 'CAST'].includes(node.fn) || node.direction)) needs.observation = true;
+    if (node.kind === 'today') needs.today = true;
+    if (node.kind === 'attribute') needs.attributes.add(node.key);
+    for (const value of Object.values(node)) if (value && typeof value === 'object') walk(value);
+  })(tree);
+  return needs;
+}
+
+const knownRequestTime = time => typeof time === 'string' && /(?:Z|[+-]\d\d:\d\d)$/i.test(time) && !Number.isNaN(new Date(time).valueOf());
+
+/** Whether the request lacks a request-level fact the condition depends on, so its rows cannot be decided at all. */
+function missingRequestFact(needs, request) {
+  if (!request || !needs) return false;
+  const context = request.context ?? {};
+  if (needs.today && !knownRequestTime(context.requestTime)) return true;
+  return [...needs.attributes].some(key => lookupRequestAttribute(request.principal, context, key).status === 'uncollected');
+}
+
 function compilePredicate(text, resource, mode, recordId) {
   const rule = mode === 'RLS' ? 'R9' : 'R4';
   const url = mode === 'RLS' ? RLS : DCF;
@@ -839,7 +866,7 @@ function compilePredicate(text, resource, mode, recordId) {
       throw new PredicateIssue(msg('row.dcfComparisonRequired'));
     }
     return {
-      ...parsed, status: 'allow', evidence: [],
+      ...parsed, status: 'allow', evidence: [], needs: predicateNeeds(parsed.tree),
       evaluate(row, options) {
         const state = { ...options, row, issues: [] };
         let bits;
@@ -886,28 +913,37 @@ function scopeCompleteness(snapshot, name, resource, account) {
   return valueAt(value, resource.id) ?? valueAt(value, resource.catalogId) ?? valueAt(value, account) ?? valueAt(value, resource.account);
 }
 
+// `uncertain` marks a range with a part whose rows cannot be determined at all (an unknown path or an
+// unusable condition). It counts only parts that survive the combination, so an absorbed part never adds it.
 function knownRange(status, evidence = [], text = { allow: 'TRUE', deny: 'FALSE', unknown: '?' }[status]) {
-  return { text, evidence, fixed: status === 'allow' ? 'TRUE' : status === 'deny' ? 'FALSE' : undefined, evaluate: () => decision(status, evidence) };
+  return {
+    text, evidence, fixed: status === 'allow' ? 'TRUE' : status === 'deny' ? 'FALSE' : undefined,
+    uncertain: status !== 'allow' && status !== 'deny', evaluate: () => decision(status, evidence),
+  };
 }
 
 function ranges(operator, parts) {
   if (parts.length === 1) return parts[0];
   const neutral = operator === 'AND' ? 'TRUE' : 'FALSE';
   const absorbing = operator === 'AND' ? 'FALSE' : 'TRUE';
-  const literals = [...new Set(parts.filter(part => part.fixed !== neutral).map(part => part.text))];
+  const live = parts.filter(part => part.fixed !== neutral);
+  const literals = [...new Set(live.map(part => part.text))];
   const fixed = parts.some(part => part.fixed === absorbing) ? absorbing : !literals.length ? neutral : undefined;
   const text = fixed ?? (literals.length > 1 ? literals.map(value => `(${value})`).join(` ${operator} `) : literals[0] ?? neutral);
   return {
-    text, fixed,
+    text, fixed, uncertain: fixed === undefined && live.some(part => part.uncertain),
     evidence: uniqueEvidence(parts.flatMap(part => part.evidence)),
     evaluate: (row, options) => combine(operator, parts.map(part => part.evaluate(row, options))),
   };
 }
 
-function predicateRange(text, resource, mode, extra, recordId) {
+function predicateRange(text, resource, mode, extra, recordId, request) {
   const compiled = compilePredicate(text, resource, mode, recordId);
   return {
     text,
+    // A condition that cannot be used, needs an observation for every row, or depends on a request-level fact
+    // the request does not carry leaves its rows undetermined, with or without sample rows.
+    uncertain: compiled.status !== 'allow' || compiled.needs?.observation === true || missingRequestFact(compiled.needs, request),
     evidence: [...extra, ...compiled.evidence],
     evaluate(row, options) {
       const matching = Array.isArray(options.predicateResults) ? options.predicateResults.filter(record =>
@@ -1008,7 +1044,7 @@ export function validateAttachmentColumns(policy, resource, { lateBound = false 
   return { status: 'allow' };
 }
 
-function attachedPolicy(snapshot, resource, attachment) {
+function attachedPolicy(snapshot, resource, attachment, request) {
   const policy = snapshot.rlsPolicies?.find(candidate => candidate.id === attachment.policyId);
   const records = [resource.id, attachment.id, attachment.policyId, attachment.shareId, ...(policy?.referenceTableIds ?? [])].filter(Boolean);
   const note = (diagnostic, kind = 'documented', extra = []) =>
@@ -1036,7 +1072,7 @@ function attachedPolicy(snapshot, resource, attachment) {
     return knownRange(schema.status, [note(msg(schema.code, schema.params), schema.kind)], schema.status === 'unknown' ? policy.predicate : undefined);
   }
   const active = evidence('rls:active', 'R9', msg('row.attachmentActive', { attachment: attachment.id }), RLS_ABOUT, 'documented', records);
-  return predicateRange(policy.predicate, resource, 'RLS', [active], policy.id);
+  return predicateRange(policy.predicate, resource, 'RLS', [active], policy.id, request);
 }
 
 function applicableRls(snapshot, principal, entry, context, expressions, resources) {
@@ -1050,7 +1086,7 @@ function applicableRls(snapshot, principal, entry, context, expressions, resourc
     if (status === 'deny') continue;
     const route = !crossAccount ? 'local' : attachment.account === principal.account ? 'consumer'
       : attachment.scope?.type === 'principal' ? 'direct' : 'producer';
-    if (status === 'allow') groups[route].push(attachedPolicy(snapshot, resource, attachment));
+    if (status === 'allow') groups[route].push(attachedPolicy(snapshot, resource, attachment, { principal, context }));
     else possible[route].push(knownRange('unknown', [
       evidence('rls:scope', 'R9', msg('row.attachmentScopeUnknown', { attachment: attachment.id }),
         RLS_ABOUT, 'missingEvidence', [resource.id, attachment.id]),
@@ -1091,6 +1127,7 @@ function mixCrossAccount(dcf, rls, resource) {
   const evidenceList = uniqueEvidence([note, ...dcf.evidence, ...rls.evidence]);
   return {
     text: `DCF (${dcf.text}) / RLS (${rls.text})`,
+    uncertain: dcf.fixed === undefined || dcf.fixed !== rls.fixed,
     evidence: evidenceList,
     evaluate(row, options) {
       const a = dcf.evaluate(row, options);
@@ -1104,12 +1141,12 @@ export function isOrdinaryAthenaView(resource) {
   return resource?.type === 'view' && ['athena', 'invoker', 'athenaInvoker'].includes(resource.viewType);
 }
 
-function viewRange(resource) {
+function viewRange(resource, request) {
   if (!isOrdinaryAthenaView(resource)) return undefined;
   const note = evidence('view:rows', 'R9',
     msg(resource.viewPredicate || resource.viewRangeKnown ? 'row.athenaViewRangeKnown' : 'row.athenaViewRangeUnknown'),
     ATHENA_VIEW, resource.viewPredicate || resource.viewRangeKnown ? 'documented' : 'missingEvidence', [resource.id]);
-  if (resource.viewPredicate) return predicateRange(resource.viewPredicate, resource, 'RLS', [note]);
+  if (resource.viewPredicate) return predicateRange(resource.viewPredicate, resource, 'RLS', [note], undefined, request);
   return knownRange(resource.viewRangeKnown === true ? 'allow' : 'unknown', [note]);
 }
 
@@ -1124,12 +1161,12 @@ export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = 
     : catalogIdFor(resource, resources);
   const rlsEntry = catalogId === resource.catalogId ? entry : { ...entry, resource: { ...resource, catalogId } };
   const rls = bypass ? { status: 'absent' } : applicableRls(snapshot, principal, rlsEntry, context, expressions ?? savedExpressionRecords(snapshot), resources);
-  const view = viewRange(resource);
+  const view = viewRange(resource, { principal, context });
   const missing = typeof entry.missing === 'string' ? decision(entry.missing) : entry.missing ?? decision('unknown');
   const prepared = select.map(path => {
     const predicates = ignoreDcf ? [] : path.predicates ?? [];
     const base = predicates.length ? ranges('AND', predicates.map((text, index) =>
-      predicateRange(text, resource, 'DCF', path.evidence ?? [], path.predicateSources?.[index])))
+      predicateRange(text, resource, 'DCF', path.evidence ?? [], path.predicateSources?.[index], { principal, context })))
       : knownRange('allow', path.evidence);
     let effective = base;
     if (rls.range) {
@@ -1149,7 +1186,8 @@ export function buildRows(snapshot, principal, entry, query = {}, { ignoreDcf = 
     const status = combine('OR', paths.length ? [...paths, missing] : [missing]).status;
     const unknown = missing.status === 'unknown' ? [knownRange('unknown', missing.evidence)] : [];
     const range = ranges('OR', [...paths.map(path => path.range), ...unknown, ...(!paths.length && !unknown.length ? [knownRange('deny', missing.evidence)] : [])]);
-    return [column.name, { status, predicate: range.text, evidence: range.evidence }, range];
+    // rowRange: whether the rows this column is visible on are known, or partly undetermined.
+    return [column.name, { status, predicate: range.text, evidence: range.evidence, rowRange: range.uncertain ? 'uncertain' : 'known' }, range];
   });
   const samples = (valueAt(snapshot.samples, resource.id) ?? []).map((row, index) => ({
     index,

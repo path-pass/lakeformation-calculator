@@ -51,6 +51,18 @@ export function tagPolicyScope(selector, expression, resource, resources, resour
   return { account: anchor?.account ?? expression?.account, region: anchor?.region ?? expression?.region };
 }
 
+const linkTypes = new Set(['catalogLink', 'databaseLink', 'tableLink'])
+
+/**
+ * The resource a Resource Link points to, as the calculation follows it: one hop to a resource that exists,
+ * is not deleted and is not itself a link. Undefined otherwise.
+ */
+export function linkTarget(snapshot, link, resources = new Map((snapshot.resources ?? []).map(item => [item.id, item]))) {
+  const target = link?.targetId === undefined ? undefined : resources.get(link.targetId)
+  if (!target || linkTypes.has(target.type) || deletedGlueObject(snapshot, target, resources)) return undefined
+  return target
+}
+
 export function deletedGlueObject(snapshot, resource, resources) {
   if (!resource) return undefined
   const visited = new Set()

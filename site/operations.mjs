@@ -1,6 +1,6 @@
 import { msg } from './diagnostics.mjs'
 import { isOrdinaryAthenaView, validateAttachmentColumns, validatePredicate } from './rows.mjs'
-import { catalogIdFor, coversS3Path, deletedGlueObject, locationPath, locationsCovering, registrationFor, registrationLocations, s3Path } from './resource-facts.mjs'
+import { catalogIdFor, coversS3Path, deletedGlueObject, locationPath, locationsCovering, registrationFor, registrationLocations, s3Path, linkTarget } from './resource-facts.mjs'
 import { isTagExpression, savedExpressionRecords } from './lf-tag-input.mjs'
 import { MAX_MATCH_LENGTH } from './matching.mjs'
 import { evidenceId, recordIds } from './evidence.mjs'
@@ -212,7 +212,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const missingTarget = !result || gone
     const linked = linkTypes.has(result?.type)
     return {
-      target: missingTarget || linked ? undefined : result,
+      target: linkTarget(snapshot, link, index),
       decision: linked ? finding('linkTarget:' + link.id, 'deny', msg('operation.linkHopLimit'), source.routes, [link.id, result.id], 'R6') :
         missingTarget ? finding('linkTarget:' + link.id, link.targetStatus === 'missing' || gone ? 'deny' : 'unknown',
           msg('operation.linkTargetMissing'), source.routes, [link.id, link.targetId, gone?.id], 'R6') :
@@ -632,6 +632,11 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const iamActor = isAthena ? principalId : operation.executionPrincipalId ?? null
     let actor = isAthena && ['iamPropagation', 'identityCenter'].includes(mode) ? operation.propagationPrincipalId : iamActor
     if (!identity(actor)) actor = null
+    // The identity whose Lake Formation permissions decide the source table, for callers that show its data.
+    details.sourcePrincipal = actor ? { id: actor } : {
+      id: null,
+      reason: msg('operation.sourcePrincipalUnresolved', { field: isAthena ? 'propagationPrincipalId' : 'executionPrincipalId' })
+    }
     const requestedDatabase = object(operation.databaseId)
     let link = object(operation.linkId) ?? (operation.linkId === undefined && requestedDatabase?.type === 'databaseLink' ? requestedDatabase : undefined)
     let item = target
@@ -657,6 +662,10 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     }
     const referenced = item?.type === 'view' && actor ? viewSources(item, actor) : { decision: skip, bases: [] }
     if (item && actor) {
+      // Whose rules decide the source table for this request: Lake Formation grants, or IAM for a hybrid table
+      // that is not opted in. Callers show Lake Formation's visible data only for the first.
+      const hybrid = api.entry(item.id, actor)?.hybrid?.metadata
+      details.sourceAccess = hybrid === 'iam' ? 'iam' : hybrid === 'unknown' || !api.entry(item.id, actor) ? 'unknown' : 'lakeFormation'
       const data = together(dataAvailability(item), selection(item, actor, operation.columns, operation.conditionColumns), referenced.decision)
       add('source', data)
       details.source = data
