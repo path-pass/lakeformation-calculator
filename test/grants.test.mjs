@@ -550,6 +550,30 @@ test('P2-4 T36 a RAM transport is refused however the UDF grant records it, and 
   }
 })
 
+test('P2-4 T36 an account-only EXECUTE grant leaves an administrator as the runtime role uncertain but able to re-grant', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const upper = grant('upper', b, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })
+  const toAdmin = { ...upper, id: 'to-admin', principalId: bAdmin.id, grantable: [] }
+  const regrant = { ...toAdmin, upstreamId: 'upper', grantorId: bAdmin.id }
+  const scene = grants => sample({ resources: [catalog, db, tbl, udf], grants, shares: [share] })
+  const decision = permission(entry(scene([upper]), udf.id, bAdmin), 'EXECUTE')
+  assert.equal(decision.status, 'unknown')
+  assert.ok(decision.evidence.every(item => item.kind !== 'inputConflict'))
+  assert.equal(can(scene([upper]), udf.id, 'EXECUTE', customer), 'deny')
+  assert.equal(can(scene([]), udf.id, 'EXECUTE', bAdmin), 'deny')
+  for (const grants of [[toAdmin], [upper, regrant], [upper, toAdmin]]) assert.equal(can(scene(grants), udf.id, 'EXECUTE', bAdmin), 'allow')
+  assert.equal(can(scene([upper]), udf.id, 'EXECUTE', bAdmin, true), 'allow')
+  assert.equal(propose(scene([upper]), { ...regrant, principalId: customer.id }, bAdmin).status, 'allow')
+  assert.equal(can(scene([upper]), udf.id, 'EXECUTE', account), 'allow')
+  assert.equal(can(scene([{ ...upper, principalId: a }]), udf.id, 'EXECUTE', ownerAdmin), 'allow')
+  for (const principals of [[bAdmin], [bAdmin, { ...account, id: 'consumer' }]]) {
+    const grants = [{ ...upper, principalId: principals[1]?.id ?? b }]
+    assert.equal(can({ ...scene(grants), principals }, udf.id, 'EXECUTE', bAdmin), 'unknown')
+  }
+  const onTable = grant('table', b, named('t'), ['SELECT', 'DESCRIBE'], { shareId: 's', grantable: ['SELECT', 'DESCRIBE'] })
+  for (const action of ['SELECT', 'DESCRIBE']) assert.equal(can(scene([onTable]), 't', action, bAdmin), 'allow')
+})
+
 test('T38 scoped LF tag vocabulary can be imported outside the Catalog resource list', () => {
   const tag = { id: 'tag', account: a, region, catalogId: 'c', key: 'dept', values: ['sales', 'hr'] }
   const snapshot = sample({ lfTags: [tag], grants: [grant('admin', p.id, named('tag'), ['MANAGE_TAG_POLICY'], { tagValues: ['sales'] })] })

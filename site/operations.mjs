@@ -32,6 +32,7 @@ const source = {
   udf: lf + 'dg/governing-user-defined-functions.html',
   udfEmr: emr + 'ReleaseGuide/emr-spark-fgac-governed-udfs.html',
   expression: lf + 'APIReference/API_CreateLFTagExpression.html',
+  expressionAdmin: lf + 'dg/managing-tag-expressions.html',
   updateExpression: lf + 'dg/TBAC-updating-expressions.html',
   rls: lf + 'dg/rls-policies-managing.html',
   rlsAttachments: lf + 'dg/rls-policies-about.html',
@@ -476,22 +477,28 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   const engineLink = (item, actor, link, { sameName = false, explicit = false, databaseLinks = false } = {}) => {
     const caller = identity(actor)
     if (!caller || !item) return unresolved('engineLink')
-    const eligible = candidate => {
+    const eligible = (candidate, throughDatabase = databaseLinks) => {
       if (!candidate || deleted(candidate) || candidate.account !== caller.account || region && candidate.region !== region) return false
       if (candidate.type === 'tableLink') return candidate.targetId === item.id && (!sameName || candidate.name === item.name)
       const database = parent(item)
-      return databaseLinks && candidate.type === 'databaseLink' && database?.type === 'database' &&
-        candidate.targetId === database.id && !deleted(database)
+      return throughDatabase && candidate.type === 'databaseLink' && database?.type === 'database' &&
+        candidate.targetId === database.id && !deleted(database) && (!sameName || candidate.name === database.name)
     }
-    const candidates = explicit ? (eligible(link) ? [link] : []) :
-      resources.filter(eligible)
-    if (!candidates.length) {
+    const candidates = explicit ? [link] : resources
+    const route = candidate => together(routeLink(candidate, 'GetTable', actor), inContainer(candidate, item))
+    const routes = candidates.filter(candidate => eligible(candidate)).map(route)
+    if (sameName && type === 'AthenaSelect' && routes.every(result => result.status === 'deny')) {
+      const databaseRoute = candidates.filter(candidate => eligible(candidate, true)).map(route).find(result => result.status !== 'deny')
+      if (databaseRoute) return together(databaseRoute, missing('engineLink:' + item.id,
+        msg('operation.viewDatabaseLinkUnconfirmed'), source.athenaSharing, [item.id]))
+    }
+    if (!routes.length) {
       const resolved = explicit && !!link || complete(snapshot, 'resources', caller)
       return finding('engineLink:' + item.id, resolved ? 'deny' : 'unknown',
         sameName ? msg('operation.engineSameNameLinkRequired') : msg('operation.engineReadableLinkRequired'),
         sameName ? (type === 'GlueSparkSelect' ? source.glueSpark : source.athenaSharing) : source.routes, [item.id, link?.id], 'R6')
     }
-    return either(candidates.map(candidate => together(routeLink(candidate, 'GetTable', actor), inContainer(candidate, item))), unresolved('engineLink', item.id))
+    return either(routes, unresolved('engineLink', item.id))
   }
 
   const selection = (item, actor, requested, conditions = [], ignoreDcf = false) => {
@@ -938,7 +945,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     return candidates.length === 1 ? candidates[0] : undefined
   }
   const lfIam = action => iam('lakeformation:' + action, '*')
-  const tagChecks = (expression, action, owner) => {
+  const tagChecks = (expression, action, owner, adminDecision) => {
     if (!owner?.account || !owner.region) return unresolved('tagCatalog', owner?.id)
     if (expression === undefined) {
       return missing('tagValues', msg('operation.tagExpressionMissing'), source.expression, [owner?.id])
@@ -967,7 +974,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
           const available = paths?.filter(path => !path.grant?.tagValues || path.grant.tagValues.some(candidate =>
             candidate === '*' || typeof candidate === 'string' && candidate.toLowerCase() === value.toLowerCase()))
           const fallback = entry?.missing ?? missing(scopeId, msg('operation.tagValuePermissionUnconfirmed', { key, value }), source.expression, [tag.id])
-          const grant = scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action)
+          const grant = adminDecision ?? (scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action))
           const resolved = own(operation.evidence, scopeId)
           if (resolved === undefined) return grant
           return together(grant, gate(scopeId, msg('operation.tagValuePermissionScope', { key, value }), source.expression, undefined, [tag.id]))
@@ -996,15 +1003,17 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       add('managementIam', lfIam(type))
       return
     }
+    const adminDecision = creating && principal.admin === 'full' && root?.account === principal.account ?
+      finding('expressionAdmin', 'allow', msg('operation.expressionAdmin'), source.expressionAdmin, [root.id], 'R9') : undefined
     const action = { UpdateLFTagExpression: 'ALTER', DeleteLFTagExpression: 'DROP', GetLFTagExpression: 'DESCRIBE', ListLFTagExpressions: 'DESCRIBE' }[type]
     if (creating) {
-      add('rootCatalog', together(permission(root, 'CREATE_LF_TAG_EXPRESSION'), finding('rootCatalog', root ? 'allow' : 'unknown',
+      add('rootCatalog', together(adminDecision ?? permission(root, 'CREATE_LF_TAG_EXPRESSION'), finding('rootCatalog', root ? 'allow' : 'unknown',
         msg('operation.expressionRootPermission'), source.expression, [root?.id], 'R9')))
     } else {
       add('expressionPermission', permission(expression, action))
     }
     if (creating || updating) add('tagValues', tagChecks(operation.expression ?? operation.proposedResource?.expression,
-      'GRANT_WITH_LF_TAG_EXPRESSION', root))
+      'GRANT_WITH_LF_TAG_EXPRESSION', root, adminDecision))
     add('managementIam', lfIam(type))
   }
 

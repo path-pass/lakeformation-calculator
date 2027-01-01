@@ -671,7 +671,13 @@ function pathsFor(ctx, resource, principal, query, allGrants) {
       if (!scope) continue
       const decision = every(scope.decision, identity, bound)
       const share = scope.share && every(scope.share, identity, bound)
-      outcomes.push({ ...scope, decision, share, grantable: every(decision, grantOptionDecision(grant, scope, resource, action)) })
+      // AWS: an EXECUTE grant to the consumer account alone is not sufficient. It does not mention an administrator as the runtime role.
+      const adminAlone = action === 'EXECUTE' && principal.admin === 'full' && principal.account !== resource.account
+        && (ctx.principals.get(grant.principalId)?.type === 'account' || /^\d{12}$/.test(grant.principalId))
+      outcomes.push({
+        ...scope, share, grantable: every(decision, grantOptionDecision(grant, scope, resource, action)),
+        decision: adminAlone ? every(decision, result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), [grant.id, resource.id, principal.id], { sources: udfSources })) : decision,
+      })
     }
   }
   tablePermissionConflicts(ctx, resource, outcomes)
