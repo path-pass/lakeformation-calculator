@@ -274,6 +274,12 @@ test('T38 P2-5 the root Catalog of another account cannot supply the permission'
   assert.equal(step(result, 'rootCatalog'), 'deny')
 })
 
+test('T38 P2-5 a child Catalog whose parent is not in the scenario does not count as the root', () => {
+  const subcatalog = resource('sub', 'catalog', 'c')
+  const result = scenario({ type: 'CreateLFTagExpression', catalogId: 'sub', expression: { dept: ['sales'] } }, { resources: [subcatalog] })
+  assert.equal(step(result, 'rootCatalog'), 'unknown')
+})
+
 test('T38 and T43 P2-6 every reference table needs registration, GetTable and grantable SELECT', () => {
   const policy = resource('policy', 'rlsPolicy', 'c')
   const ref = { ...table, registration: 'lf' }
@@ -300,11 +306,43 @@ test('T38 P2-6 proposed RLS creation and update accept only live registered base
     assert.equal(check({ registration: undefined, location: undefined }), 'unknown')
     assert.equal(check({}, { permissions: { 't:SELECT:grantable': deny } }), 'deny')
     assert.equal(check({}, { iam: input => input.action === 'glue:GetTable' ? deny : allow }), 'deny')
-    const both = (references, permissions) => scenario({ ...operation, references }, { resources: [...resources, ref, other], permissions }).status
+    const both = (references, changes, fields) => scenario({ ...operation, references }, { resources: [...resources, ref, { ...other, ...fields }], ...changes }).status
     assert.equal(both(['t', 'other']), 'allow')
-    assert.equal(both(['t', 'other'], { 'other:SELECT:grantable': deny }), 'deny')
+    assert.equal(both(['t', 'other'], { permissions: { 'other:SELECT:grantable': deny } }), 'deny')
+    assert.equal(both(['t', 'other'], { iam: input => input.action === 'glue:GetTable' && input.resource === 'other' ? deny : allow }), 'deny')
+    assert.equal(both(['t', 'other'], {}, { registration: 'unregistered' }), 'deny')
     assert.equal(both(['t', 'unseen']), 'unknown')
-    assert.equal(scenario({ ...operation, predicate: 'EXISTS (SELECT 1 FROM d.t)' }, { resources: [...resources, ref] }).status, 'unknown')
+    const query = (sql, references) => scenario({ ...operation, references, predicate: `EXISTS (SELECT 1 FROM ${sql})` }, { resources: [...resources, ref] }).status
+    assert.equal(query('d.t'), 'unknown')
+    assert.equal(query('d.t', ['t']), 'allow')
+    assert.equal(query('"111122223333".d.t', ['t']), 'unknown')
+  }
+})
+
+test('T43 P2-6 a reference table the SQL does not name cannot decide an unresolved predicate', () => {
+  const ref = { ...table, registration: 'lf' }
+  const resources = [catalog, database, resource('policy', 'rlsPolicy', 'c'), resource('c2', 'catalog'), resource('d2', 'database', 'c2', { name: 'd' })]
+  for (const operation of [{ type: 'CreateRLSPolicy', catalogId: 'c' }, { type: 'UpdateRLSPolicy', targetId: 'policy' }]) {
+    const check = (sql, fields, permissions, references = ['t']) => scenario({ ...operation, predicate: `EXISTS (SELECT 1 FROM ${sql})`, references }, {
+      resources: [...resources, { ...ref, id: 'other', name: 'other' }, { ...ref, ...fields }], permissions
+    })
+    const denied = { 't:SELECT:grantable': deny }
+    for (const sql of ['d.ghost g WHERE g.n = 1', 'elsewhere.t g WHERE g.n = 1']) {
+      const result = check(sql, {}, denied)
+      assert.equal(result.status, 'unknown')
+      assert.equal(step(result, 'referenceTables'), 'unknown')
+    }
+    for (const sql of ['D.T a WHERE a.ghost = 1', 'd.ghost g JOIN d.t a ON a.id = g.n']) {
+      assert.equal(step(check(sql), 'policyPredicate'), 'unknown')
+      assert.equal(check(sql).status, 'unknown')
+      assert.equal(check(sql, {}, denied).status, 'deny')
+      assert.equal(check(sql, {}, denied, ['other', 't']).status, 'deny')
+      assert.equal(check(sql, { parentId: undefined }, denied).status, 'deny')
+    }
+    for (const unsuitable of [{ deleted: true }, { account: 'A' }, { parentId: 'd2' }]) {
+      assert.equal(check('d.t a WHERE a.id = 1', unsuitable).status, 'deny')
+    }
+    assert.equal(check('(d.t) WHERE 1 = 1', {}, denied).status, 'deny')
   }
 })
 
@@ -344,6 +382,9 @@ test('T44 P2-1 every base table of a shared ordinary view needs its own share an
     assert.equal(source({ links: [link('t'), ...links] }), 'deny')
   }
   assert.equal(source({ fields: { baseTables: [...view.baseTables, { tableId: 'unseen', columns: ['id'] }] } }), 'unknown')
+  const through = linkId => source({ fields: { baseTables: [view.baseTables[0], { ...view.baseTables[1], linkId }] } })
+  assert.equal(through('t2-link'), 'allow')
+  assert.equal(through('t-link'), 'deny')
   const unshared = { links: [], shares: { t: deny, t2: deny } }
   assert.equal(source({ ...unshared, fields: { viewType: 'securityDefiner', definerId: 'job', definerTrust: true, engineSupported: true } }), 'allow')
   assert.equal(source({ ...unshared, fields: { account: 'B' } }), 'allow')
@@ -407,11 +448,15 @@ test('T36 P2-4 EXECUTE evidence that contradicts the scenario is uncertain in th
   const throughRam = { ...grant, mechanism: undefined, shareId: 'ram' }
   const accountOnly = { ...grant, principalId: consumer, grantable: ['EXECUTE'] }
   assert.equal(run([grant]).status, 'allow')
-  for (const [grants, fields] of [[[throughRam]], [[accountOnly]], [[grant], { evidence: { udfExecute: 'deny' } }]]) {
+  const mixed = { ...grant, shareId: 'ram' }
+  const orphan = { ...mixed, upstreamId: 'gone' }
+  for (const [grants, fields] of [[[throughRam]], [[accountOnly]], [[mixed]], [[orphan]], [[grant], { evidence: { udfExecute: 'deny' } }]]) {
     const result = run(grants, fields)
     assert.equal(result.status, 'unknown')
-    assert.equal(result.steps.find(item => item.id === 'udfExecute').evidence[0].kind, 'inputConflict')
+    assert.ok(result.steps.find(item => item.id === 'udfExecute').evidence.some(item => item.kind === 'inputConflict'))
   }
+  assert.equal(run([mixed], { evidence: { udfExecute: 'deny' } }).status, 'deny')
+  assert.equal(run([{ ...grant, effective: undefined }]).status, 'allow')
   assert.equal(run([throughRam], { evidence: {} }).status, 'deny')
   assert.equal(run([throughRam], { evidence: { udfExecute: 'unknown' } }).status, 'unknown')
   assert.equal(run([grant], { shareMechanism: 'ram' }).status, 'deny')

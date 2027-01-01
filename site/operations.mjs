@@ -1093,10 +1093,17 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
         !referenceIds.length || expected.has(undefined) || expected.size !== supplied.size ||
         [...expected].some(tableId => !supplied.has(tableId))) return tablesUnconfirmed()
     }
+    const same = (sqlName, name) => !name || sqlName.toLowerCase() === name.toLowerCase()
     for (const referenceId of referenceIds) {
       const table = object(referenceId)
       if (!table) {
         add('referenceTables', unresolved('referenceTable', referenceId))
+        continue
+      }
+      // While the predicate is unresolved, only a table that its SQL names, in any Catalog or state, can decide the answer.
+      if (syntax?.status === 'unknown' && syntax.referenceTables.length &&
+        !syntax.referenceTables.some(parts => same(parts.at(-1), table.name) && same(parts.at(-2), parent(table)?.name))) {
+        tablesUnconfirmed()
         continue
       }
       const refCatalog = catalogOf(table)
@@ -1154,7 +1161,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const recorded = permission(item, 'EXECUTE', actor)
     const observe = value => gate('udfExecute', msg('operation.udfExecuteObserved'), source.udfEmr, value, [item.id, actor])
     const observed = crossAccount && mechanism?.toLowerCase() !== 'ram' && own(operation.evidence, 'udfExecute') !== undefined
-    add('udfExecute', !observed ? recorded :
+    const conflicting = recorded.status === 'unknown' && recorded.evidence.some(item => item.kind === 'inputConflict')
+    add('udfExecute', !observed || conflicting && observe().status === 'allow' ? recorded :
       observe(observe().status === 'unknown' ? undefined : { allow: true, deny: false }[recorded.status]))
     add('udfMetadata', glueIam('GetUserDefinedFunction', item, actor, { metadata: true }))
     add('udfArtifact', gate('udfArtifact', msg('operation.udfArtifactAccess'), source.udfEmr, operation.udfArtifact, [item.id]))

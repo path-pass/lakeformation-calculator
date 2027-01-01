@@ -367,15 +367,16 @@ function sharing(ctx, grant, resource, recipient, action, proposed = false, cons
   if (!proposed && actualShare?.status === 'deny') {
     return actualShare
   }
-  const modes = resource.type === 'udf' ? unique([grant.mechanism, record?.mechanism].filter(Boolean)) : []
-  if (modes.length === 1 && modes[0] === 'ram') {
-    return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
+  if (!grant.upstreamId && !aggregate && proposed && grantsOption(grant, action)) {
+    return result('deny', 'R6', msg('grant.externalPrincipalOptionUnsupported'), ids)
   }
-  if (grant.upstreamId && modes.length > 1) return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
+  const modes = resource.type === 'udf'
+    ? unique([grant.mechanism, grant.shareMechanism, record?.mechanism].filter(Boolean).map(mode => String(mode).toLowerCase())) : []
+  if (modes.length > 1) return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { kind: 'inputConflict', sources: udfSources })
+  if (modes[0] === 'ram') return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
   if (grant.upstreamId) return !proposed && actualShare ? every(prerequisite, actualShare) : prerequisite
-  if (!aggregate && proposed && grantsOption(grant, action)) return result('deny', 'R6', msg('grant.externalPrincipalOptionUnsupported'), ids)
   if (resource.type === 'udf' && !grant.upstreamId) {
-    const observedEmr = modes.length === 1 && modes[0] === 'emr' && grant.effective === true && !proposed
+    const observedEmr = modes[0] === 'emr' && grant.effective === true && !proposed
     if (!observedEmr || action !== 'EXECUTE') {
       return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
     }
@@ -583,9 +584,10 @@ function compatibility(ctx, resource, grants) {
 }
 
 function compatibilityFor(ctx, resource, grants) {
+  const datashareTable = resource.type === 'table' && isDatashare(ctx, resource)
   const records = grants.filter(grant => grant.principalId === 'IAMAllowedPrincipals' && !grant.revoked && grant.effective !== false
-    && actions(grant.permissions).includes('ALL') && scopeMatch(ctx, grant.selector, resource, grant))
-  if (resource.type === 'table' && isDatashare(ctx, resource)) {
+    && (datashareTable || actions(grant.permissions).includes('ALL')) && scopeMatch(ctx, grant.selector, resource, grant))
+  if (datashareTable) {
     return result('deny', 'R7', msg('grant.datashareIamAllowedPrincipalsDisabled'), [resource.id, ...records.map(grant => grant.id)], {
       kind: records.length || resource.iamAllowedPrincipals === true ? 'inputConflict' : undefined,
       sources: [datashareSource],

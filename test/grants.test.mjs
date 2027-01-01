@@ -455,6 +455,16 @@ test('P2-3 T40 refuses IAMAllowedPrincipals on datashare tables from every scope
   assert.deepEqual(imported([catalog, mapped, plain], [compatibility]), ['lf', 'inputConflict'])
   assert.deepEqual(imported([{ ...catalog, federation }, db, plain], [compatibility]), ['lf', 'inputConflict'])
   assert.deepEqual(imported([catalog, mapped, plain]), ['lf', undefined])
+  for (const permissions of [['SELECT'], ['DESCRIBE']]) {
+    for (const scope of [named('t'), allTables, policy({ dept: ['sales'] })]) {
+      const partial = { ...compatibility, selector: scope, permissions }
+      assert.deepEqual(imported([catalog, mapped, plain], [partial]), ['lf', 'inputConflict'])
+      assert.deepEqual(imported([catalog, db, plain], [partial]), ['lf', undefined])
+    }
+    for (const inactive of [{ revoked: true }, { effective: false }, { selector: named('d') }]) {
+      assert.deepEqual(imported([catalog, mapped, plain], [{ ...compatibility, permissions, ...inactive }]), ['lf', undefined])
+    }
+  }
   const offer = (selector, ...resources) => propose(sample({ resources: [catalog, ...resources] }), { ...compatibility, selector }, ownerAdmin).status
   for (const [selector, ...tables] of [[named('t'), plain], [allTables], [policy({ dept: ['sales'] }), plain]]) {
     assert.equal(offer(selector, db, ...tables), 'allow')
@@ -508,6 +518,35 @@ test('P2-4 T36 a UDF grant and its share that name different mechanisms are unce
     assert.equal(execute('emr', 'ram'), 'unknown')
     for (const shared of ['ram', undefined]) assert.equal(execute('ram', shared), 'deny')
     assert.equal(execute(undefined, 'ram'), 'deny')
+  }
+})
+
+test('P2-4 T36 a RAM transport is refused however the UDF grant records it, and RAM beside EMR is a conflict', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const resources = [catalog, db, udf]
+  const direct = grant('direct', customer.id, named(udf.id), ['EXECUTE'], { effective: true })
+  const upper = { ...direct, id: 'upper', principalId: b, mechanism: 'emr', grantable: ['EXECUTE'] }
+  const lower = { ...direct, id: 'lower', upstreamId: 'upper', grantorId: bAdmin.id }
+  const offer = fields => propose(sample({ resources }), { ...direct, ...fields }, ownerAdmin, { producerVersion: 4 }).status
+  for (const fields of [{ mechanism: 'RAM' }, { shareMechanism: 'ram' }, { shareMechanism: 'RAM' }]) {
+    assert.equal(offer(fields), 'deny')
+    for (const grants of [[{ ...direct, ...fields }], [{ ...lower, ...fields }, upper]]) {
+      assert.equal(can(sample({ resources, grants }), udf.id, 'EXECUTE', customer), 'deny')
+    }
+  }
+  for (const fields of [{ mechanism: 'EMR' }, { shareMechanism: 'emr' }]) {
+    assert.equal(offer(fields), 'unknown')
+    assert.equal(can(sample({ resources, grants: [{ ...direct, ...fields }] }), udf.id, 'EXECUTE', customer), 'allow')
+  }
+  const both = { mechanism: 'emr', shareMechanism: 'ram' }
+  assert.equal(offer(both), 'unknown')
+  assert.equal(offer({ ...both, grantable: ['EXECUTE'] }), 'deny')
+  for (const [fields, mechanism] of [[{ mechanism: 'EMR' }, 'RAM'], [{ shareMechanism: 'RAM' }, 'emr'], [both]]) {
+    for (const grants of [[{ ...direct, ...fields, shareId: 's' }], [{ ...lower, ...fields, shareId: 's' }, upper]]) {
+      const execute = permission(entry(sample({ resources, grants, shares: [{ ...share, mechanism }] }), udf.id, customer), 'EXECUTE')
+      assert.equal(execute.status, 'unknown')
+      assert.ok(execute.evidence.some(item => item.kind === 'inputConflict'))
+    }
   }
 })
 
