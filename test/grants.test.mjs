@@ -440,6 +440,28 @@ test('P2-3 T40 rejects impossible datashare IAMAllowedPrincipals grants and pres
   assert.equal(propose(snapshot, { ...compatibility, selector: allTables }, ownerAdmin).status, 'deny')
 })
 
+test('P2-3 T40 refuses IAMAllowedPrincipals on datashare tables from every scope and reports conflicting records', () => {
+  const federation = 'redshiftDatashare'
+  const compatibility = grant('compat', 'IAMAllowedPrincipals', named('t'), ['ALL'])
+  const plain = { ...tbl, registration: 'unregistered', tags: { dept: 'sales' } }
+  const imported = (resources, grants = []) => {
+    const { hybrid } = entry(sample({ resources, grants }))
+    return [hybrid.metadata, hybrid.evidence.find(item => item.code === 'grant.datashareIamAllowedPrincipalsDisabled')?.kind]
+  }
+  const mapped = { ...db, federation }
+  const flagged = { ...plain, iamAllowedPrincipals: true }
+  assert.deepEqual(imported([catalog, db, flagged]), ['iam', undefined])
+  assert.deepEqual(imported([catalog, mapped, flagged]), ['lf', 'inputConflict'])
+  assert.deepEqual(imported([catalog, mapped, plain], [compatibility]), ['lf', 'inputConflict'])
+  assert.deepEqual(imported([{ ...catalog, federation }, db, plain], [compatibility]), ['lf', 'inputConflict'])
+  assert.deepEqual(imported([catalog, mapped, plain]), ['lf', undefined])
+  const offer = (selector, ...resources) => propose(sample({ resources: [catalog, ...resources] }), { ...compatibility, selector }, ownerAdmin).status
+  for (const [selector, ...tables] of [[named('t'), plain], [allTables], [policy({ dept: ['sales'] }), plain]]) {
+    assert.equal(offer(selector, db, ...tables), 'allow')
+    assert.equal(offer(selector, mapped, ...tables), 'deny')
+  }
+})
+
 test('P2-4 T36 distinguishes explicit RAM UDF grants, unknown mechanisms, and observed EMR grants', () => {
   const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
   const execution = grant('execution', customer.id, named(udf.id), ['EXECUTE'], { shareId: 's', effective: true })
@@ -455,6 +477,21 @@ test('P2-4 T36 distinguishes explicit RAM UDF grants, unknown mechanisms, and ob
   assert.equal(can(snapshot, udf.id, 'EXECUTE', customer), 'allow')
   snapshot.shares[0].status = 'revoked'
   assert.equal(can(snapshot, udf.id, 'EXECUTE', customer), 'deny')
+})
+
+test('P2-4 T36 EMR UDF grants need an observed mechanism and a role grant below the account grant', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const direct = grant('direct', customer.id, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true })
+  const upper = { ...direct, id: 'upper', principalId: b, grantable: ['EXECUTE'] }
+  const lower = grant('lower', customer.id, named(udf.id), ['EXECUTE'], { upstreamId: 'upper', grantorId: bAdmin.id })
+  const execute = (grants, shares = []) => can(sample({ resources: [catalog, db, udf], grants, shares }), udf.id, 'EXECUTE', customer)
+  assert.equal(execute([direct]), 'allow')
+  assert.equal(execute([{ ...direct, effective: undefined }]), 'unknown')
+  assert.equal(execute([{ ...direct, shareId: 's' }], [share]), 'unknown')
+  assert.equal(propose(sample({ resources: [catalog, db, udf] }), direct, ownerAdmin, { producerVersion: 4 }).status, 'unknown')
+  assert.equal(execute([upper]), 'deny')
+  assert.equal(execute([upper, lower]), 'allow')
+  assert.equal(execute([{ ...upper, grantable: [] }, lower]), 'deny')
 })
 
 test('T38 scoped LF tag vocabulary can be imported outside the Catalog resource list', () => {

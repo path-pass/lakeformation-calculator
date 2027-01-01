@@ -142,6 +142,18 @@ test('T21 and T40 P2-2 ordinary table creation checks location and datashare blo
   }).status, 'deny')
 })
 
+test('T40 P2-2 CreateTable is denied in a datashare database reached through a link or mapped by its Catalog', () => {
+  const link = resource('dl', 'databaseLink', 'c', { targetId: 'd' })
+  const federation = 'redshiftDatashare'
+  const create = (targetId, root = catalog, target = database) => scenario({ type: 'CreateTable', targetId, path: 's3://example/new' }, {
+    resources: [root, target, table, link]
+  }).status
+  assert.equal(create('d'), 'allow')
+  assert.equal(create('dl'), 'allow')
+  assert.equal(create('dl', catalog, { ...database, federation }), 'deny')
+  assert.equal(create('d', { ...catalog, federation }), 'deny')
+})
+
 const athena = {
   type: 'AthenaSelect', targetId: 't', columns: ['id'], workgroupMode: 'iam',
   workgroupArn: 'workgroup', resultMode: 'managed', evidence: { resultConfiguration: 'allow' }
@@ -235,6 +247,33 @@ test('T38 P2-5 the root Catalog grant is required along with every key/value', (
   assert.equal(scenario(operation, { ...changes, permissions: { 'tag:GRANT_WITH_LF_TAG_EXPRESSION': deny } }).status, 'deny')
 })
 
+test('T38 P2-5 a grant only on a child Catalog cannot save an expression in the full simulator', () => {
+  const create = { id: 'create', principalId: 'p', permissions: ['CREATE_LF_TAG_EXPRESSION'] }
+  const snapshot = {
+    schemaVersion: 1, resources: [catalog, resource('sub', 'catalog', 'c')], principals: [principal],
+    lfTags: [{ id: 'tag', catalogId: 'c', key: 'dept', values: ['sales'] }],
+    iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:CreateLFTagExpression', resource: '*', status: 'allow' }],
+    completeness: { grants: 'complete', resources: 'complete' }
+  }
+  const decide = (grantedOn, catalogId) => simulate({ ...snapshot, grants: [
+    { ...create, selector: { type: 'named', resourceId: grantedOn } },
+    { ...create, id: 'value', selector: { type: 'named', resourceId: 'tag' }, permissions: ['GRANT_WITH_LF_TAG_EXPRESSION'] }
+  ] }, { principalId: 'p', region, operation: { type: 'CreateLFTagExpression', catalogId, expression: { dept: ['sales'] } } }).operation.status
+  for (const requested of ['sub', 'c', undefined]) {
+    assert.equal(decide('sub', requested), 'deny')
+    assert.equal(decide('c', requested), 'allow')
+  }
+})
+
+test('T38 P2-5 the root Catalog of another account cannot supply the permission', () => {
+  const foreign = resource('foreign', 'catalog', undefined, { account: 'A' })
+  const tag = resource('tag', 'lfTag', 'foreign', { account: 'A', key: 'dept', values: ['sales'] })
+  const result = scenario({ type: 'CreateLFTagExpression', catalogId: 'foreign', expression: { dept: ['sales'] } }, {
+    resources: [catalog, foreign, tag]
+  })
+  assert.equal(step(result, 'rootCatalog'), 'deny')
+})
+
 test('T38 and T43 P2-6 every reference table needs registration, GetTable and grantable SELECT', () => {
   const policy = resource('policy', 'rlsPolicy', 'c')
   const ref = { ...table, registration: 'lf' }
@@ -245,6 +284,28 @@ test('T38 and T43 P2-6 every reference table needs registration, GetTable and gr
   assert.equal(scenario(operation, { ...changes, iam: input => input.action === 'glue:GetTable' ? deny : allow }).status, 'deny')
   assert.equal(scenario(operation, { ...changes, resources: [catalog, database, table, policy] }).status, 'deny')
   assert.equal(scenario({ ...operation, references: ['unspecified'] }, changes).status, 'unknown')
+})
+
+test('T38 P2-6 proposed RLS creation and update accept only live registered base tables of the policy Catalog', () => {
+  const ref = { ...table, registration: 'lf' }
+  const other = { ...ref, id: 'other', name: 'other' }
+  const resources = [catalog, database, resource('policy', 'rlsPolicy', 'c'), resource('c2', 'catalog'), resource('d2', 'database', 'c2')]
+  for (const operation of [{ type: 'CreateRLSPolicy', catalogId: 'c' }, { type: 'UpdateRLSPolicy', targetId: 'policy' }]) {
+    const check = (fields, changes) => scenario({ ...operation, references: ['t'] }, { resources: [...resources, { ...ref, ...fields }], ...changes }).status
+    assert.equal(check(), 'allow')
+    assert.equal(check({ registration: 'hybrid' }), 'allow')
+    for (const unsuitable of [{ type: 'view' }, { type: 'tableLink' }, { deleted: true }, { account: 'A' }, { parentId: 'd2' }, { registration: 'unregistered' }]) {
+      assert.equal(check(unsuitable), 'deny', operation.type + ' ' + JSON.stringify(unsuitable))
+    }
+    assert.equal(check({ registration: undefined, location: undefined }), 'unknown')
+    assert.equal(check({}, { permissions: { 't:SELECT:grantable': deny } }), 'deny')
+    assert.equal(check({}, { iam: input => input.action === 'glue:GetTable' ? deny : allow }), 'deny')
+    const both = (references, permissions) => scenario({ ...operation, references }, { resources: [...resources, ref, other], permissions }).status
+    assert.equal(both(['t', 'other']), 'allow')
+    assert.equal(both(['t', 'other'], { 'other:SELECT:grantable': deny }), 'deny')
+    assert.equal(both(['t', 'unseen']), 'unknown')
+    assert.equal(scenario({ ...operation, predicate: 'EXISTS (SELECT 1 FROM d.t)' }, { resources: [...resources, ref] }).status, 'unknown')
+  }
 })
 
 test('T38 policy metadata and policy attachments have different LF checks', () => {
@@ -262,6 +323,30 @@ test('T44 P2-1 ordinary cross-account views require all underlying shares and sa
   baseLink.name = 'different'
   glueRead(baseLink)
   assert.equal(step(run(query), 'source'), 'deny')
+})
+
+test('T44 P2-1 every base table of a shared ordinary view needs its own share and local same-name link', () => {
+  const shared = { ...table, account: 'A' }
+  const second = { ...shared, id: 't2', name: 't2' }
+  const view = resource('v', 'view', 'd', {
+    account: 'A', columns, viewType: 'athena', viewRangeKnown: true, baseTables: ['t', 't2'].map(tableId => ({ tableId, columns: ['id'] }))
+  })
+  const link = (targetId, fields) => resource(targetId + '-link', 'tableLink', 'd', { name: targetId, targetId, ...fields })
+  const source = ({ links = [link('t'), link('t2')], shares = { t: allow, t2: allow }, fields } = {}) => step(scenario({ ...athena, targetId: 'v' }, {
+    resources: [catalog, database, shared, second, { ...view, ...fields }, link('v'), ...links],
+    entries: Object.fromEntries(Object.entries(shares).map(([id, share]) => [id, { share }]))
+  }), 'source')
+  assert.equal(source(), 'allow')
+  assert.equal(source({ shares: { t: deny, t2: deny } }), 'deny')
+  assert.equal(source({ shares: { t: allow, t2: deny } }), 'deny')
+  assert.equal(source({ shares: { t: allow } }), 'unknown')
+  for (const links of [[], [link('t2', { name: 'different' })], [link('t2', { account: 'A' })]]) {
+    assert.equal(source({ links: [link('t'), ...links] }), 'deny')
+  }
+  assert.equal(source({ fields: { baseTables: [...view.baseTables, { tableId: 'unseen', columns: ['id'] }] } }), 'unknown')
+  const unshared = { links: [], shares: { t: deny, t2: deny } }
+  assert.equal(source({ ...unshared, fields: { viewType: 'securityDefiner', definerId: 'job', definerTrust: true, engineSupported: true } }), 'allow')
+  assert.equal(source({ ...unshared, fields: { account: 'B' } }), 'allow')
 })
 
 test('T45 Glue Spark FGAC applies the same-name link requirement independently of Glue metadata', () => {
@@ -283,6 +368,25 @@ test('T36 P2-4 EMR governed UDF execution requires independent transport and exe
   assert.equal(scenario(operation, changes).status, 'unknown')
   assert.equal(scenario({ ...operation, shareMechanism: 'ram' }, changes).status, 'deny')
   assert.equal(scenario({ ...operation, shareMechanism: 'emr', evidence: { ...operation.evidence, udfArtifact: 'allow' } }, changes).status, 'allow')
+})
+
+test('T36 P2-4 an unstated UDF mechanism stays uncertain and observed EXECUTE decides the EMR path', () => {
+  const udf = resource('f', 'udf', 'd', { account: 'A', governanceMode: 'LAKE_FORMATION' })
+  const operation = {
+    type: 'ExecuteUDF', targetId: 'f', engine: 'emrServerless', mode: 'fgac', engineVersion: '7.14.0', shareMechanism: 'emr',
+    executionPrincipalId: 'job', udfDeclared: true, udfArtifact: true, evidence: { udfExecute: 'allow' }
+  }
+  const run = (fields, execute = { status: 'unknown', evidence: [] }, target = udf) => scenario({ ...operation, ...fields }, {
+    resources: [catalog, database, table, target], permissions: { 'f:EXECUTE': execute }
+  })
+  assert.equal(run().status, 'allow')
+  assert.equal(run({ evidence: {} }).status, 'unknown')
+  assert.equal(run({ evidence: { udfExecute: 'deny' } }).status, 'deny')
+  assert.equal(run({ shareMechanism: undefined }).status, 'unknown')
+  assert.equal(run({ engine: 'emrEc2', engineVersion: 'emr-spark-8.2.0', udfApproved: true }).status, 'allow')
+  const local = run({ shareMechanism: undefined, evidence: {} }, allow, { ...udf, account: 'B' })
+  assert.equal(step(local, 'udfShare'), undefined)
+  assert.equal(local.status, 'allow')
 })
 
 test('T17 GetTable on the IAM hybrid pathway returns the full metadata', () => {
