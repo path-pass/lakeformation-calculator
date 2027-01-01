@@ -297,11 +297,6 @@ test('T38 P2-5 a full administrator of the root Catalog account needs no grant t
   const noRoot = create(full, { root: { ...catalog, deleted: true } })
   assert.equal(noRoot.status, 'deny')
   assert.equal(step(noRoot, 'rootCatalog'), 'deny')
-  const unlisted = { lfTags: [{ ...tag, values: undefined }] }
-  assert.equal(create(full, unlisted).status, 'unknown')
-  const grants = [['c', 'CREATE_LF_TAG_EXPRESSION'], ['tag', 'GRANT_WITH_LF_TAG_EXPRESSION']].map(([resourceId, permission]) =>
-    ({ id: 'on-' + resourceId, principalId: 'p', selector: { type: 'named', resourceId }, permissions: [permission] }))
-  for (const fields of [{}, full]) assert.equal(create(fields, { ...unlisted, grants }).status, 'allow')
 })
 
 test('T38 P2-5 a full administrator of the root Catalog account needs no grant to update or delete an expression', () => {
@@ -334,43 +329,67 @@ test('T38 P2-5 a full administrator of the root Catalog account needs no grant t
   const update = changes => run('UpdateLFTagExpression', changes).status
   for (const expression of [{ dept: ['hr'] }, { team: ['sales'] }]) assert.equal(update({ request: { expression } }), 'deny')
   assert.equal(update({ lfTags: [{ ...tag, deleted: true }] }), 'deny')
-  assert.equal(update({ lfTags: [{ ...tag, values: undefined }] }), 'unknown')
 })
 
-test('T38 P2-5 the administrator exception for expressions holds only when the recorded facts agree', () => {
+test('T38 P2-5 the administrator exception for expressions applies only to plain records', () => {
   const [home, far] = ['111122223333', '222233334444']
   const inHome = (id, type, fields) => resource(id, type, 'c', { account: home, ...fields })
-  const [west, foreign] = [{ id: 'west', region: 'us-west-2' }, { id: 'foreign', account: far }].map(item => ({ ...resource(item.id, 'catalog'), account: home, ...item }))
-  const sub = inHome('sub', 'catalog')
-  const dead = { ...sub, deleted: true }
-  const below = { ...sub, id: 'below', name: 'below', parentId: 'sub' }
-  const link = targetId => inHome('link', 'catalogLink', { targetId })
   const unscoped = { account: undefined, region: undefined }
-  const decide = (type, { resources = [], record, tag, catalogId }) => simulate(imported({
-    schemaVersion: 1, resources: [{ ...catalog, account: home, catalogId: 'c' }, ...resources], principals: [{ ...principal, account: home, admin: 'full' }], grants: [],
-    lfTags: [{ id: 'tag', name: 'dept', key: 'dept', account: home, region, catalogId: 'c', values: ['sales'], ...tag }],
-    expressions: [{ id: 'e', name: 'e', account: home, region, catalogId: 'c', expression: { dept: ['sales'] }, ...record }],
+  const nowhere = { catalogId: undefined }
+  const [west, foreign] = [{ id: 'west', region: 'us-west-2' }, { id: 'foreign', account: far }].map(item => ({ ...resource(item.id, 'catalog'), account: home, ...item }))
+  const [sub, dead] = [{}, { deleted: true }].map(fields => inHome('sub', 'catalog', fields))
+  const below = { ...sub, id: 'below', name: 'below', parentId: 'sub' }
+  const link = inHome('link', 'catalogLink', { targetId: 'sub' })
+  const second = { ...resource('second', 'catalog'), account: home }
+  const tag = { id: 'tag', name: 'dept', key: 'dept', account: home, region, catalogId: 'c', values: ['sales'] }
+  const another = fields => ({ tags: [{ ...tag, id: 'another', ...fields }] })
+  const [onRoot, onTag] = [['c', 'CREATE_LF_TAG_EXPRESSION'], ['tag', 'GRANT_WITH_LF_TAG_EXPRESSION']].map(([resourceId, permission]) =>
+    ({ id: 'on-' + resourceId, principalId: 'p', selector: { type: 'named', resourceId }, permissions: [permission] }))
+  const onExpression = { ...onRoot, id: 'on-e', selector: { type: 'named', resourceId: 'e' }, permissions: ['ALTER', 'DROP'] }
+  const decide = (type, selfReference, { resources = [], record, tag: fields, tags = [], catalogId, grants = [], admin = 'full', known = 'complete' }) => simulate(imported({
+    schemaVersion: 1, resources: [{ ...catalog, account: home, catalogId: selfReference }, ...resources], principals: [{ ...principal, account: home, admin }], grants,
+    lfTags: [{ ...tag, ...fields }, ...tags], expressions: [{ id: 'e', name: 'e', account: home, region, catalogId: 'c', expression: { dept: ['sales'] }, ...record }],
     iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:' + type, resource: '*', status: 'allow' }],
-    completeness: { grants: 'complete', resources: 'complete', iam: 'complete' }
-  }), { principalId: 'p', region, operation: { type, targetId: type.startsWith('Create') ? undefined : 'e', catalogId, expression: { dept: ['sales'] } } }).operation.status
+    completeness: { grants: 'complete', resources: known, iam: 'complete' }
+  }), { principalId: 'p', region, operation: { type, targetId: type.startsWith('Create') ? undefined : 'e', catalogId, expression: { dept: ['Sales'] } } }).operation.status
   const [create, update, remove] = ['CreateLFTagExpression', 'UpdateLFTagExpression', 'DeleteLFTagExpression']
   const check = (types, expected, scenes) => {
-    for (const type of types) for (const scene of scenes) assert.equal(decide(type, scene), expected, type + ' ' + JSON.stringify(scene))
+    for (const type of types) for (const scene of scenes) for (const selfReference of ['c', undefined]) {
+      assert.equal(decide(type, selfReference, scene), expected, type + ' ' + JSON.stringify({ selfReference, ...scene }))
+    }
   }
-  check([update, remove], 'allow', [{ resources: [sub, below], record: { catalogId: 'below', ...unscoped } }])
+
+  check([create, update, remove], 'allow', [{}, { resources: [sub, below], catalogId: 'below' }, { resources: [{ ...second, deleted: true }] }, { grants: [onRoot, onExpression] }, { grants: [onTag] }])
+  check([create, update, remove], 'deny', [
+    { resources: [dead], catalogId: 'sub' }, { resources: [dead, below], catalogId: 'below' }, { resources: [sub, link], catalogId: 'link' },
+    { resources: [second], catalogId: 'c' }
+  ])
+  check([update, remove], 'allow', [{ resources: [sub, below], record: { catalogId: 'below', ...unscoped } }, { record: nowhere }, { record: { ...nowhere, parentId: 'c', ...unscoped } }])
+  check(['GetLFTagExpression', 'ListLFTagExpressions'], 'deny', [{ record: { ...nowhere, parentId: 'c', ...unscoped } }])
+  check([remove], 'allow', [{ tag: { values: ['hr'] } }])
   check([update, remove], 'deny', [
-    { record: { account: far } }, { record: { region: 'us-west-2' } },
+    { record: { account: far } }, { record: { region: 'us-west-2' } }, { record: { ...nowhere, region: undefined } },
     { resources: [dead], record: { catalogId: 'sub', ...unscoped } }, { resources: [dead, below], record: { catalogId: 'below', ...unscoped } },
     { resources: [dead], record: { parentId: 'sub', ...unscoped } }, { resources: [dead], record: { parentId: 'c', catalogId: 'sub', ...unscoped } },
-    { record: { catalogId: 'unseen' }, catalogId: 'c' }
+    { record: { catalogId: 'unseen' }, catalogId: 'c' }, { record: { parentId: 'c', catalogId: 'unseen' } }, { resources: [sub, link], record: { catalogId: 'link' } }
   ])
-  check([create, update, remove], 'allow', [{ resources: [sub, below], catalogId: 'below' }, { resources: [sub, link('sub')], catalogId: 'link' }])
-  check([create, update, remove], 'deny', [
-    { resources: [dead], catalogId: 'sub' }, { resources: [dead, below], catalogId: 'below' },
-    { resources: [sub, { ...link('sub'), deleted: true }], catalogId: 'link' }, { resources: [dead, link('sub')], catalogId: 'link' },
-    { resources: [foreign, link('foreign')], catalogId: 'link' }, { resources: [west, link('west')], catalogId: 'link' }, { resources: [link('unseen')], catalogId: 'link' }
+  check([create, update], 'allow', [
+    { tag: nowhere }, { resources: [sub], tag: { catalogId: 'sub' } }, { tag: { values: ['SALES', 'hr'], tagValues: ['hr', 'sales'] } }, { tag: { values: undefined, tagValues: ['sales'] } },
+    another({ deleted: true }), another({ name: 'team', key: 'team' }), another({ region: 'us-west-2', catalogId: undefined }),
+    { resources: [dead, below], ...another({ account: far, catalogId: 'below' }) }
   ])
-  check([create, update], 'deny', [{ resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [west], tag: { catalogId: 'west' } }])
+  for (const grants of [[], [onTag]]) {
+    check([create, update], 'deny', [
+      { resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [west], tag: { catalogId: 'west' } }, { tag: { catalogId: 'unseen' } },
+      { resources: [sub, link], tag: { catalogId: 'link' } }, { tag: { tagValues: ['sales', 'hr'] } }, { tag: { values: ['hr'], tagValues: ['sales'] } }, { tag: { values: ['hr'] }, known: 'partial' },
+      another({}), another({ values: ['hr'] }), another({ values: undefined }), another({ account: far }), another({ account: far, parentId: 'unseen' })
+    ].map(scene => ({ ...scene, grants })))
+    check([create, update], 'unknown', [{ tag: { values: undefined }, grants }, { tag: { values: undefined }, ...another({ deleted: true }), grants }])
+  }
+  for (const admin of [undefined, 'full']) {
+    check([create, update], 'allow', [{ resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [second], catalogId: 'c' }, { tag: { values: undefined } }, another({ values: ['hr'] })]
+      .map(scene => ({ ...scene, admin, grants: [onRoot, onExpression, onTag] })))
+  }
 })
 
 test('T38 P2-5 a child Catalog whose parent is not in the scenario does not count as the root', () => {
