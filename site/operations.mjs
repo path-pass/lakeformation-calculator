@@ -32,6 +32,7 @@ const source = {
   udf: lf + 'dg/governing-user-defined-functions.html',
   udfEmr: emr + 'ReleaseGuide/emr-spark-fgac-governed-udfs.html',
   expression: lf + 'APIReference/API_CreateLFTagExpression.html',
+  expressionAdmin: lf + 'dg/managing-tag-expressions.html',
   updateExpression: lf + 'dg/TBAC-updating-expressions.html',
   rls: lf + 'dg/rls-policies-managing.html',
   rlsAttachments: lf + 'dg/rls-policies-about.html',
@@ -476,22 +477,28 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
   const engineLink = (item, actor, link, { sameName = false, explicit = false, databaseLinks = false } = {}) => {
     const caller = identity(actor)
     if (!caller || !item) return unresolved('engineLink')
-    const eligible = candidate => {
+    const eligible = (candidate, throughDatabase = databaseLinks) => {
       if (!candidate || deleted(candidate) || candidate.account !== caller.account || region && candidate.region !== region) return false
       if (candidate.type === 'tableLink') return candidate.targetId === item.id && (!sameName || candidate.name === item.name)
       const database = parent(item)
-      return databaseLinks && candidate.type === 'databaseLink' && database?.type === 'database' &&
-        candidate.targetId === database.id && !deleted(database)
+      return throughDatabase && candidate.type === 'databaseLink' && database?.type === 'database' &&
+        candidate.targetId === database.id && !deleted(database) && (!sameName || candidate.name === database.name)
     }
-    const candidates = explicit ? (eligible(link) ? [link] : []) :
-      resources.filter(eligible)
-    if (!candidates.length) {
+    const candidates = explicit ? [link] : resources
+    const route = candidate => together(routeLink(candidate, 'GetTable', actor), inContainer(candidate, item))
+    const routes = candidates.filter(candidate => eligible(candidate)).map(route)
+    if (sameName && type === 'AthenaSelect' && item.account !== caller.account && routes.every(result => result.status === 'deny')) {
+      const databaseRoute = candidates.filter(candidate => eligible(candidate, true)).map(route).find(result => result.status !== 'deny')
+      if (databaseRoute) return together(databaseRoute, missing('engineLink:' + item.id,
+        msg('operation.viewDatabaseLinkUnconfirmed'), source.athenaSharing, [item.id]))
+    }
+    if (!routes.length) {
       const resolved = explicit && !!link || complete(snapshot, 'resources', caller)
       return finding('engineLink:' + item.id, resolved ? 'deny' : 'unknown',
         sameName ? msg('operation.engineSameNameLinkRequired') : msg('operation.engineReadableLinkRequired'),
         sameName ? (type === 'GlueSparkSelect' ? source.glueSpark : source.athenaSharing) : source.routes, [item.id, link?.id], 'R6')
     }
-    return either(candidates.map(candidate => together(routeLink(candidate, 'GetTable', actor), inContainer(candidate, item))), unresolved('engineLink', item.id))
+    return either(routes, unresolved('engineLink', item.id))
   }
 
   const selection = (item, actor, requested, conditions = [], ignoreDcf = false) => {
@@ -938,7 +945,30 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     return candidates.length === 1 ? candidates[0] : undefined
   }
   const lfIam = action => iam('lakeformation:' + action, '*')
-  const tagChecks = (expression, action, owner) => {
+  // The tags as recorded. The ones in `index` also carry the fields of their Catalog.
+  const recordedTags = () => [...resources, ...(snapshot.lfTags ?? []).map(tag => ({ ...tag, type: 'lfTag' }))]
+    .filter(item => item.type === 'lfTag' && typeof (item.key ?? item.name) === 'string')
+  // AWS: full administrators manage LF-Tag expressions without a grant. Applied only when every record is plain: live, in the one live root Catalog of the
+  // caller's account and Region, under live Catalogs without links, and with one live tag for each key. Otherwise the recorded grants decide.
+  const administers = (root, records, expression) => {
+    const inScope = item => ['account', 'region'].every(key => item[key] === undefined || item[key] === root[key])
+    const chain = item => [...ancestry(item), ...ancestry(object(item.catalogId))]
+    const plain = (item, kind) => item?.type === kind && Boolean(chain(item).includes(root) || item.account && item.region) &&
+      chain(item).every(part => inScope(part) && !deleted(part) &&
+        [part.parentId, part.catalogId].every(above => above === undefined || object(above)?.type === 'catalog'))
+    const plainTag = ([key, values]) => {
+      const live = recordedTags().filter(item => (item.key ?? item.name).toLowerCase() === key.toLowerCase() &&
+        (inScope(item) || chain(item).includes(root)) && !chain(item).some(deleted))
+      const lists = [live[0]?.values, live[0]?.tagValues].filter(list => list !== undefined)
+      if (live.length !== 1 || !plain(live[0], 'lfTag') || !lists.every(list => Array.isArray(list) && list.every(value => typeof value === 'string'))) return false
+      const [listed, other = listed] = lists.map(list => list.map(value => value.toLowerCase()).sort())
+      return JSON.stringify(listed) === JSON.stringify(other) && (!listed || values.every(value => listed.includes(value.toLowerCase())))
+    }
+    return principal.admin === 'full' && Boolean(root) && rootCatalog({ account: principal.account, region: root.region }) === root &&
+      [query.region, operation.region].every(value => !value || value === root.region) && records.every(record => plain(...record)) &&
+      (expression === undefined || isTagExpression(expression) && Object.entries(expression).every(plainTag))
+  }
+  const tagChecks = (expression, action, owner, adminDecision) => {
     if (!owner?.account || !owner.region) return unresolved('tagCatalog', owner?.id)
     if (expression === undefined) {
       return missing('tagValues', msg('operation.tagExpressionMissing'), source.expression, [owner?.id])
@@ -947,12 +977,12 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       source.expression, [owner.id], 'R9', 'invalidInput')
     const checks = []
     for (const [key, values] of Object.entries(expression)) {
-      const candidates = [...index.values()].filter(item => item.type === 'lfTag' && item.account === owner.account &&
+      const candidates = (adminDecision ? recordedTags() : [...index.values()]).filter(item => item.type === 'lfTag' && item.account === owner.account &&
         item.region === owner.region && String(item.key ?? item.name).toLowerCase() === key.toLowerCase())
       for (const value of values) {
         const matches = candidates.filter(tag => {
           const vocabulary = tag.values ?? tag.tagValues
-          return !vocabulary || vocabulary.some(item => typeof item === 'string' && item.toLowerCase() === value.toLowerCase())
+          return !Array.isArray(vocabulary) || vocabulary.some(item => typeof item === 'string' && item.toLowerCase() === value.toLowerCase())
         })
         const scopeId = 'tag:' + key + ':' + value
         if (!matches.length) {
@@ -967,7 +997,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
           const available = paths?.filter(path => !path.grant?.tagValues || path.grant.tagValues.some(candidate =>
             candidate === '*' || typeof candidate === 'string' && candidate.toLowerCase() === value.toLowerCase()))
           const fallback = entry?.missing ?? missing(scopeId, msg('operation.tagValuePermissionUnconfirmed', { key, value }), source.expression, [tag.id])
-          const grant = scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action)
+          const explicit = scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action)
+          const grant = !adminDecision || deleted(tag) ? explicit : tag.values ?? tag.tagValues ? adminDecision :
+            missing(scopeId, msg('operation.tagValueMissing', { key, value }), source.expression, [tag.id])
           const resolved = own(operation.evidence, scopeId)
           if (resolved === undefined) return grant
           return together(grant, gate(scopeId, msg('operation.tagValuePermissionScope', { key, value }), source.expression, undefined, [tag.id]))
@@ -997,14 +1029,21 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       return
     }
     const action = { UpdateLFTagExpression: 'ALTER', DeleteLFTagExpression: 'DROP', GetLFTagExpression: 'DESCRIBE', ListLFTagExpressions: 'DESCRIBE' }[type]
+    const tagged = creating || updating
+    const body = tagged ? operation.expression ?? operation.proposedResource?.expression : undefined
+    const tagValues = adminDecision => tagChecks(body, 'GRANT_WITH_LF_TAG_EXPRESSION', root, adminDecision)
+    const granted = creating ? permission(root, 'CREATE_LF_TAG_EXPRESSION') : permission(expression, action)
+    const explicit = granted.status === 'allow' && (!tagged || tagValues().status === 'allow')
+    const adminDecision = action !== 'DESCRIBE' && !explicit &&
+      administers(root, [[specifiedCatalog ?? root, 'catalog'], creating ? [root, 'catalog'] : [expression, 'lfTagExpression']], body) ?
+      finding('expressionAdmin', 'allow', msg('operation.expressionAdmin'), source.expressionAdmin, [root.id], 'R9') : undefined
     if (creating) {
-      add('rootCatalog', together(permission(root, 'CREATE_LF_TAG_EXPRESSION'), finding('rootCatalog', root ? 'allow' : 'unknown',
+      add('rootCatalog', together(adminDecision ?? granted, finding('rootCatalog', root ? 'allow' : 'unknown',
         msg('operation.expressionRootPermission'), source.expression, [root?.id], 'R9')))
     } else {
-      add('expressionPermission', permission(expression, action))
+      add('expressionPermission', adminDecision ?? granted)
     }
-    if (creating || updating) add('tagValues', tagChecks(operation.expression ?? operation.proposedResource?.expression,
-      'GRANT_WITH_LF_TAG_EXPRESSION', root))
+    if (tagged) add('tagValues', tagValues(adminDecision))
     add('managementIam', lfIam(type))
   }
 
@@ -1084,6 +1123,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const tablesUnconfirmed = () => add('referenceTables',
       missing('referenceTables', msg('operation.rlsReferenceBindingsUnconfirmed'), source.rlsReferences, [policy?.id, ...referenceIds]))
     if (syntax && syntax.status !== 'allow') add('policyPredicate', syntax)
+    if (syntax && principal.account && syntax.referenceTables.some(parts => parts.length === 3 && /^\d{12}$/.test(parts[0]) && parts[0] !== principal.account)) {
+      return add('referenceTables', finding('referenceTables', 'deny', msg('operation.rlsReferenceTableRequirements'), source.rlsReferences, [policy?.id, ...referenceIds], 'R9'))
+    }
     if (references !== undefined && !Array.isArray(references) || !predicate && !referenceIds.length) return tablesUnconfirmed()
     if (syntax?.hasSubquery && syntax.status === 'allow') {
       const resolved = syntax.referenceTables.map(parts => resolveReferenceTable(parts)?.id)
@@ -1093,10 +1135,17 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
         !referenceIds.length || expected.has(undefined) || expected.size !== supplied.size ||
         [...expected].some(tableId => !supplied.has(tableId))) return tablesUnconfirmed()
     }
+    const same = (sqlName, name) => !name || sqlName.toLowerCase() === name.toLowerCase()
     for (const referenceId of referenceIds) {
       const table = object(referenceId)
       if (!table) {
         add('referenceTables', unresolved('referenceTable', referenceId))
+        continue
+      }
+      // While the predicate is unresolved, only a table that its SQL names, in any Catalog or state, can decide the answer.
+      if (syntax?.status === 'unknown' && syntax.referenceTables.length &&
+        !syntax.referenceTables.some(parts => same(parts.at(-1), table.name) && same(parts.at(-2), parent(table)?.name))) {
+        tablesUnconfirmed()
         continue
       }
       const refCatalog = catalogOf(table)
@@ -1151,10 +1200,12 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
         finding('udfShare', 'deny', msg('operation.udfRamShareUnsupported'), source.udf, [item.id], 'R6') :
         gate('udfShare', msg('operation.udfEmrCrossAccountGrant'), source.udfEmr, shared, [item.id]))
     }
-    const execute = crossAccount && mechanism?.toLowerCase() !== 'ram' && own(operation.evidence, 'udfExecute') !== undefined ?
-      gate('udfExecute', msg('operation.udfExecuteObserved'), source.udfEmr, undefined, [item.id, actor]) :
-      permission(item, 'EXECUTE', actor)
-    add('udfExecute', execute)
+    const recorded = permission(item, 'EXECUTE', actor)
+    const observe = value => gate('udfExecute', msg('operation.udfExecuteObserved'), source.udfEmr, value, [item.id, actor])
+    const observed = crossAccount && mechanism?.toLowerCase() !== 'ram' && own(operation.evidence, 'udfExecute') !== undefined
+    const conflicting = recorded.status === 'unknown' && recorded.evidence.some(item => item.kind === 'inputConflict')
+    add('udfExecute', !observed || conflicting && observe().status === 'allow' ? recorded :
+      observe(observe().status === 'unknown' ? undefined : { allow: true, deny: false }[recorded.status]))
     add('udfMetadata', glueIam('GetUserDefinedFunction', item, actor, { metadata: true }))
     add('udfArtifact', gate('udfArtifact', msg('operation.udfArtifactAccess'), source.udfEmr, operation.udfArtifact, [item.id]))
     const udfType = operation.udfUse ?? 'query'
@@ -1197,8 +1248,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const producer = resource?.account ?? grant.producerAccount ?? operation.producerAccount
     const external = recipient?.account && producer && (recipient.account !== producer || ['organization', 'ou'].includes(recipient.type))
     const downstream = principal.account !== producer && recipient?.account === principal.account
-    const mechanism = String(grant.mechanism ?? grant.shareMechanism ?? '').toLowerCase()
-    if (external && !downstream && resource?.type !== 'location' && (resource?.type !== 'udf' || mechanism === 'ram')) {
+    const mechanism = grant.mechanism ?? grant.shareMechanism
+    if (external && !downstream && resource?.type !== 'location' && (resource?.type !== 'udf' || typeof mechanism === 'string' && mechanism.toLowerCase() === 'ram')) {
       add('grantRam', gate('grantRam', msg('operation.grantRamPrerequisites'), source.grant,
         operation.ramReady, [resource?.id, recipient.id]))
     }

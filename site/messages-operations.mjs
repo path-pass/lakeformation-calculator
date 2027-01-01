@@ -199,6 +199,11 @@ export default {
     "This engine request requires a local resource link with the same name as its target.",
     "このエンジンのリクエストには、参照先と同じ名前のローカルリソースリンクが必要です。",
   ],
+  'operation.viewDatabaseLinkUnconfirmed': [
+    "AWS 未说明能否通过库链接查询共享视图。",
+    "AWS does not state whether a shared view can be queried through a database link.",
+    "共有ビューをデータベースリンク経由でクエリできるかどうかは、AWS のドキュメントに記載されていません。",
+  ],
   'operation.engineReadableLinkRequired': [
     "该引擎请求需要可读的本地资源链接。",
     "This engine request requires a readable local resource link.",
@@ -528,6 +533,11 @@ export default {
     "CREATE_LF_TAG_EXPRESSION 必须在账号和区域的根 Catalog 获得。",
     "CREATE_LF_TAG_EXPRESSION must be granted on the root Catalog of the account and Region.",
     "CREATE_LF_TAG_EXPRESSION は、対象アカウントおよびリージョンのルート Catalog で許可されている必要があります。",
+  ],
+  'operation.expressionAdmin': [
+    "全权数据湖管理员可在本账号创建、更新和删除 LF-Tag 表达式。",
+    "Full data lake administrators can create, update and delete LF-Tag expressions in their account.",
+    "全権限を持つデータレイク管理者は、自分のアカウントで LF-Tag 式を作成、更新、削除できます。",
   ],
   'operation.rlsAdminPolicy': [
     "全权数据湖管理员可管理本账号的 RLS 策略和附件。",

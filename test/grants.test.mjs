@@ -440,6 +440,38 @@ test('P2-3 T40 rejects impossible datashare IAMAllowedPrincipals grants and pres
   assert.equal(propose(snapshot, { ...compatibility, selector: allTables }, ownerAdmin).status, 'deny')
 })
 
+test('P2-3 T40 refuses IAMAllowedPrincipals on datashare tables from every scope and reports conflicting records', () => {
+  const federation = 'redshiftDatashare'
+  const compatibility = grant('compat', 'IAMAllowedPrincipals', named('t'), ['ALL'])
+  const plain = { ...tbl, registration: 'unregistered', tags: { dept: 'sales' } }
+  const imported = (resources, grants = []) => {
+    const { hybrid } = entry(sample({ resources, grants }))
+    return [hybrid.metadata, hybrid.evidence.find(item => item.code === 'grant.datashareIamAllowedPrincipalsDisabled')?.kind]
+  }
+  const mapped = { ...db, federation }
+  const flagged = { ...plain, iamAllowedPrincipals: true }
+  assert.deepEqual(imported([catalog, db, flagged]), ['iam', undefined])
+  assert.deepEqual(imported([catalog, mapped, flagged]), ['lf', 'inputConflict'])
+  assert.deepEqual(imported([catalog, mapped, plain], [compatibility]), ['lf', 'inputConflict'])
+  assert.deepEqual(imported([{ ...catalog, federation }, db, plain], [compatibility]), ['lf', 'inputConflict'])
+  assert.deepEqual(imported([catalog, mapped, plain]), ['lf', undefined])
+  for (const permissions of [['SELECT'], ['DESCRIBE']]) {
+    for (const scope of [named('t'), allTables, policy({ dept: ['sales'] })]) {
+      const partial = { ...compatibility, selector: scope, permissions }
+      assert.deepEqual(imported([catalog, mapped, plain], [partial]), ['lf', 'inputConflict'])
+      assert.deepEqual(imported([catalog, db, plain], [partial]), ['lf', undefined])
+    }
+    for (const inactive of [{ revoked: true }, { effective: false }, { selector: named('d') }]) {
+      assert.deepEqual(imported([catalog, mapped, plain], [{ ...compatibility, permissions, ...inactive }]), ['lf', undefined])
+    }
+  }
+  const offer = (selector, ...resources) => propose(sample({ resources: [catalog, ...resources] }), { ...compatibility, selector }, ownerAdmin).status
+  for (const [selector, ...tables] of [[named('t'), plain], [allTables], [policy({ dept: ['sales'] }), plain]]) {
+    assert.equal(offer(selector, db, ...tables), 'allow')
+    assert.equal(offer(selector, mapped, ...tables), 'deny')
+  }
+})
+
 test('P2-4 T36 distinguishes explicit RAM UDF grants, unknown mechanisms, and observed EMR grants', () => {
   const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
   const execution = grant('execution', customer.id, named(udf.id), ['EXECUTE'], { shareId: 's', effective: true })
@@ -455,6 +487,167 @@ test('P2-4 T36 distinguishes explicit RAM UDF grants, unknown mechanisms, and ob
   assert.equal(can(snapshot, udf.id, 'EXECUTE', customer), 'allow')
   snapshot.shares[0].status = 'revoked'
   assert.equal(can(snapshot, udf.id, 'EXECUTE', customer), 'deny')
+})
+
+test('P2-4 T36 EMR UDF grants need an observed mechanism and a role grant below the account grant', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const direct = grant('direct', customer.id, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true })
+  const upper = { ...direct, id: 'upper', principalId: b, grantable: ['EXECUTE'] }
+  const lower = grant('lower', customer.id, named(udf.id), ['EXECUTE'], { upstreamId: 'upper', grantorId: bAdmin.id })
+  const execute = (grants, shares = []) => can(sample({ resources: [catalog, db, udf], grants, shares }), udf.id, 'EXECUTE', customer)
+  assert.equal(execute([direct]), 'allow')
+  assert.equal(execute([{ ...direct, effective: undefined }]), 'unknown')
+  assert.equal(execute([{ ...direct, shareId: 's' }], [share]), 'unknown')
+  assert.equal(propose(sample({ resources: [catalog, db, udf] }), direct, ownerAdmin, { producerVersion: 4 }).status, 'unknown')
+  assert.equal(execute([upper]), 'deny')
+  assert.equal(execute([upper, lower]), 'allow')
+  assert.equal(execute([{ ...upper, grantable: [] }, lower]), 'deny')
+})
+
+test('P2-4 T36 a UDF grant and its share that name different mechanisms are uncertain, also for a re-grant', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const direct = grant('direct', customer.id, named(udf.id), ['EXECUTE'], { effective: true })
+  const upper = { ...direct, id: 'upper', principalId: b, mechanism: 'emr', grantable: ['EXECUTE'] }
+  const lower = { ...direct, id: 'lower', upstreamId: 'upper', grantorId: bAdmin.id }
+  for (const [item, ...above] of [[direct], [lower, upper]]) {
+    const execute = (mechanism, shared) => can(sample({
+      resources: [catalog, db, udf], shares: [{ ...share, mechanism: shared }], grants: [{ ...item, mechanism, shareId: 's' }, ...above],
+    }), udf.id, 'EXECUTE', customer)
+    assert.equal(execute('emr', 'emr'), 'allow')
+    assert.equal(execute('ram', 'emr'), 'unknown')
+    assert.equal(execute('emr', 'ram'), 'unknown')
+    for (const shared of ['ram', undefined]) assert.equal(execute('ram', shared), 'deny')
+    assert.equal(execute(undefined, 'ram'), 'deny')
+  }
+})
+
+test('P2-4 T36 a RAM transport is refused however the UDF grant records it, and RAM beside EMR is a conflict', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const resources = [catalog, db, udf]
+  const direct = grant('direct', customer.id, named(udf.id), ['EXECUTE'], { effective: true })
+  const upper = { ...direct, id: 'upper', principalId: b, mechanism: 'emr', grantable: ['EXECUTE'] }
+  const lower = { ...direct, id: 'lower', upstreamId: 'upper', grantorId: bAdmin.id }
+  const offer = fields => propose(sample({ resources }), { ...direct, ...fields }, ownerAdmin, { producerVersion: 4 }).status
+  for (const fields of [{ mechanism: 'RAM' }, { shareMechanism: 'ram' }, { shareMechanism: 'RAM' }]) {
+    assert.equal(offer(fields), 'deny')
+    for (const grants of [[{ ...direct, ...fields }], [{ ...lower, ...fields }, upper]]) {
+      assert.equal(can(sample({ resources, grants }), udf.id, 'EXECUTE', customer), 'deny')
+    }
+  }
+  for (const fields of [{ mechanism: 'EMR' }, { shareMechanism: 'emr' }]) {
+    assert.equal(offer(fields), 'unknown')
+    assert.equal(can(sample({ resources, grants: [{ ...direct, ...fields }] }), udf.id, 'EXECUTE', customer), 'allow')
+  }
+  const both = { mechanism: 'emr', shareMechanism: 'ram' }
+  assert.equal(offer(both), 'unknown')
+  assert.equal(offer({ ...both, grantable: ['EXECUTE'] }), 'deny')
+  for (const [fields, mechanism] of [[{ mechanism: 'EMR' }, 'RAM'], [{ shareMechanism: 'RAM' }, 'emr'], [both]]) {
+    for (const grants of [[{ ...direct, ...fields, shareId: 's' }], [{ ...lower, ...fields, shareId: 's' }, upper]]) {
+      const execute = permission(entry(sample({ resources, grants, shares: [{ ...share, mechanism }] }), udf.id, customer), 'EXECUTE')
+      assert.equal(execute.status, 'unknown')
+      assert.ok(execute.evidence.some(item => item.kind === 'inputConflict'))
+    }
+  }
+})
+
+test('P2-4 T36 a transport that is not text never counts as EMR', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const direct = grant('direct', customer.id, named(udf.id), ['EXECUTE'], { effective: true })
+  const upper = { ...direct, id: 'upper', principalId: b, mechanism: 'emr', grantable: ['EXECUTE'] }
+  const lower = { ...direct, id: 'lower', upstreamId: 'upper', grantorId: bAdmin.id }
+  const scene = (grants, mechanism = 'ram') => sample({ resources: [catalog, db, tbl, udf], grants, shares: [{ ...share, mechanism }] })
+  const execute = (item, mechanism) => can(scene([item, upper], mechanism), udf.id, 'EXECUTE', customer)
+  const offer = (fields, actor, id = 'grant') => simulate(scene([upper]), {
+    principalId: actor.id, operation: { type: 'GrantPermissions', grant: fields, producerVersion: 4 }
+  }).operation.steps.find(item => item.id === id)?.status
+  for (const odd of [['emr'], ['ram'], { toString: 'emr' }, 7, true, false]) {
+    for (const item of [direct, lower]) {
+      for (const fields of [{ mechanism: odd }, { shareMechanism: odd }, { mechanism: 'emr', shareMechanism: odd }]) assert.equal(execute({ ...item, ...fields }), 'unknown')
+      assert.equal(execute({ ...item, shareId: 's' }, odd), 'unknown')
+    }
+    assert.equal(offer({ ...direct, mechanism: odd }, ownerAdmin), 'unknown')
+    assert.equal(offer({ ...lower, mechanism: odd }, bAdmin), 'unknown')
+  }
+  assert.equal(offer({ ...direct, mechanism: 'RAM' }, ownerAdmin, 'grantRam'), 'unknown')
+})
+
+test('P2-4 T36 a proposed UDF re-grant inside the consumer account gets the transport decision of an imported one', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const upper = grant('upper', b, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })
+  const onTable = grant('table', b, named('t'), ['SELECT'], { shareId: 's', grantable: ['SELECT'] })
+  const snapshot = sample({ resources: [catalog, db, tbl, udf], grants: [upper, onTable], shares: [share] })
+  const regrant = fields => propose(snapshot, grant('new', customer.id, named(udf.id), ['EXECUTE'], fields), bAdmin).status
+  for (const upstreamId of ['upper', undefined]) {
+    for (const fields of [{}, { mechanism: 'emr' }, { mechanism: '' }, { mechanism: null }]) assert.equal(regrant({ upstreamId, ...fields }), 'allow')
+    for (const fields of [{ mechanism: 'ram' }, { shareMechanism: 'RAM' }, { shareId: 's' }]) assert.equal(regrant({ upstreamId, ...fields }), 'deny')
+    for (const fields of [{ mechanism: 'emr', shareMechanism: 'ram' }, { mechanism: 'emr', shareId: 's' }]) assert.equal(regrant({ upstreamId, ...fields }), 'unknown')
+  }
+  assert.equal(propose(snapshot, grant('new', customer.id, named('t'), ['SELECT'], { upstreamId: 'table', mechanism: 'ram' }), bAdmin).status, 'allow')
+})
+
+test('P2-4 T36 a UDF re-grant that states a mechanism other than EMR or RAM is uncertain', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const upper = grant('upper', b, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })
+  const scene = (...grants) => sample({ resources: [catalog, db, tbl, udf], grants, shares: [{ ...share, mechanism: 'glue' }] })
+  const decide = fields => {
+    const lower = { ...upper, id: 'lower', principalId: customer.id, upstreamId: 'upper', grantorId: bAdmin.id, grantable: [], mechanism: undefined, ...fields }
+    return [propose(scene(upper), lower, bAdmin), permission(entry(scene(upper, lower), udf.id, customer), 'EXECUTE')]
+  }
+  for (const fields of [{ mechanism: 'unknown' }, { mechanism: 'glue' }, { shareMechanism: 'Glue' }, { shareId: 's' }]) {
+    for (const decision of decide(fields)) {
+      assert.equal(decision.status, 'unknown', JSON.stringify(fields))
+      assert.ok(decision.evidence.every(item => item.kind !== 'inputConflict'))
+    }
+  }
+  for (const fields of [{}, { mechanism: 'EMR' }]) assert.deepEqual(decide(fields).map(decision => decision.status), ['allow', 'allow'])
+})
+
+test('P2-4 T36 an account-only EXECUTE grant leaves an administrator as the runtime role uncertain but able to re-grant', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const upper = grant('upper', b, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })
+  const toAdmin = { ...upper, id: 'to-admin', principalId: bAdmin.id, grantable: [] }
+  const regrant = { ...toAdmin, upstreamId: 'upper', grantorId: bAdmin.id }
+  const scene = grants => sample({ resources: [catalog, db, tbl, udf], grants, shares: [share] })
+  const decision = permission(entry(scene([upper]), udf.id, bAdmin), 'EXECUTE')
+  assert.equal(decision.status, 'unknown')
+  assert.ok(decision.evidence.every(item => item.kind !== 'inputConflict'))
+  assert.equal(can(scene([upper]), udf.id, 'EXECUTE', customer), 'deny')
+  assert.equal(can(scene([]), udf.id, 'EXECUTE', bAdmin), 'deny')
+  for (const grants of [[toAdmin], [upper, regrant], [upper, toAdmin]]) assert.equal(can(scene(grants), udf.id, 'EXECUTE', bAdmin), 'allow')
+  assert.equal(can(scene([upper]), udf.id, 'EXECUTE', bAdmin, true), 'allow')
+  assert.equal(propose(scene([upper]), { ...regrant, principalId: customer.id }, bAdmin).status, 'allow')
+  assert.equal(can(scene([upper]), udf.id, 'EXECUTE', account), 'allow')
+  assert.equal(can(scene([{ ...upper, principalId: a }]), udf.id, 'EXECUTE', ownerAdmin), 'allow')
+  for (const principals of [[bAdmin], [bAdmin, { ...account, id: 'consumer' }]]) {
+    const grants = [{ ...upper, principalId: principals[1]?.id ?? b }]
+    assert.equal(can({ ...scene(grants), principals }, udf.id, 'EXECUTE', bAdmin), 'unknown')
+  }
+  const onTable = grant('table', b, named('t'), ['SELECT', 'DESCRIBE'], { shareId: 's', grantable: ['SELECT', 'DESCRIBE'] })
+  for (const action of ['SELECT', 'DESCRIBE']) assert.equal(can(scene([onTable]), 't', action, bAdmin), 'allow')
+})
+
+test('P2-4 T36 an EXECUTE grant to an organization alone leaves a member account administrator as the runtime role uncertain', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const memberships = ['org']
+  const [role, admin] = [customer, bAdmin].map(item => ({ ...item, memberships }))
+  for (const type of ['organization', 'ou']) {
+    const upper = grant('upper', 'org', named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })
+    const toAdmin = { ...upper, id: 'to-admin', principalId: admin.id, grantable: [] }
+    const regrant = { ...toAdmin, upstreamId: 'upper', grantorId: admin.id }
+    const onTable = grant('table', 'org', named('t'), ['SELECT', 'DESCRIBE'], { shareId: 's', grantable: ['SELECT', 'DESCRIBE'] })
+    const scene = (...grants) => sample({
+      resources: [catalog, db, tbl, udf], grants, shares: [share], principals: [role, admin, bAdmin, ownerAdmin, account, { id: 'org', account: a, type }]
+    })
+    const decision = permission(entry(scene(upper), udf.id, admin), 'EXECUTE')
+    assert.equal(decision.status, 'unknown')
+    assert.ok(decision.evidence.every(item => item.kind !== 'inputConflict'))
+    for (const grants of [[toAdmin], [upper, regrant], [upper, toAdmin]]) assert.equal(can(scene(...grants), udf.id, 'EXECUTE', admin), 'allow')
+    assert.equal(can(scene(upper), udf.id, 'EXECUTE', role), 'deny')
+    assert.equal(can(scene(upper), udf.id, 'EXECUTE', { ...admin, memberships: [] }), 'deny')
+    assert.equal(can(scene(upper), udf.id, 'EXECUTE', admin, true), 'allow')
+    assert.equal(propose(scene(upper), { ...regrant, principalId: role.id }, admin).status, 'allow')
+    for (const action of ['SELECT', 'DESCRIBE']) assert.equal(can(scene(onTable), 't', action, admin), 'allow')
+  }
 })
 
 test('T38 scoped LF tag vocabulary can be imported outside the Catalog resource list', () => {

@@ -339,6 +339,20 @@ function crossAccountGrantUnsupported(resource, action, grant, recipient) {
     || recipient?.type === 'identityCenter' || Boolean(grant?.condition)
 }
 
+// How a UDF grant reaches the consumer: allow for EMR, deny for RAM, unknown for anything else it states, notApplicable when it states nothing.
+function udfTransport(ctx, grant, resource) {
+  const record = ctx.shares.get(grant.shareId)
+  const ids = [grant.id, resource.id, record?.id]
+  const modes = unique([grant.mechanism, grant.shareMechanism, record?.mechanism].filter(mode => mode != null && mode !== '')
+    .map(mode => typeof mode === 'string' ? mode.toLowerCase() : undefined))
+  if (modes.length > 1 || modes.length && !modes[0]) {
+    return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { kind: 'inputConflict', sources: udfSources })
+  }
+  if (modes[0] === 'ram') return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
+  if (modes.length && modes[0] !== 'emr') return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
+  return known(modes.length ? 'allow' : 'notApplicable')
+}
+
 function sharing(ctx, grant, resource, recipient, action, proposed = false, consumerAccount) {
   const record = ctx.shares.get(grant.shareId)
   const ids = [grant.id, resource.id, record?.id]
@@ -367,17 +381,14 @@ function sharing(ctx, grant, resource, recipient, action, proposed = false, cons
   if (!proposed && actualShare?.status === 'deny') {
     return actualShare
   }
-  if (resource.type === 'udf' && grant.mechanism === 'ram') {
-    return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
+  if (!grant.upstreamId && !aggregate && proposed && grantsOption(grant, action)) {
+    return result('deny', 'R6', msg('grant.externalPrincipalOptionUnsupported'), ids)
   }
+  const transport = resource.type === 'udf' ? udfTransport(ctx, grant, resource) : known('notApplicable')
+  if (['deny', 'unknown'].includes(transport.status)) return transport
   if (grant.upstreamId) return !proposed && actualShare ? every(prerequisite, actualShare) : prerequisite
-  if (!aggregate && proposed && grantsOption(grant, action)) return result('deny', 'R6', msg('grant.externalPrincipalOptionUnsupported'), ids)
   if (resource.type === 'udf' && !grant.upstreamId) {
-    const modes = unique([grant.mechanism, record?.mechanism].filter(Boolean))
-    if (modes.length === 1 && modes[0] === 'ram') {
-      return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
-    }
-    const observedEmr = modes.length === 1 && modes[0] === 'emr' && grant.effective === true && !proposed
+    const observedEmr = transport.status === 'allow' && grant.effective === true && !proposed
     if (!observedEmr || action !== 'EXECUTE') {
       return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
     }
@@ -585,9 +596,10 @@ function compatibility(ctx, resource, grants) {
 }
 
 function compatibilityFor(ctx, resource, grants) {
+  const datashareTable = resource.type === 'table' && isDatashare(ctx, resource)
   const records = grants.filter(grant => grant.principalId === 'IAMAllowedPrincipals' && !grant.revoked && grant.effective !== false
-    && actions(grant.permissions).includes('ALL') && scopeMatch(ctx, grant.selector, resource, grant))
-  if (resource.type === 'table' && isDatashare(ctx, resource)) {
+    && (datashareTable || actions(grant.permissions).includes('ALL')) && scopeMatch(ctx, grant.selector, resource, grant))
+  if (datashareTable) {
     return result('deny', 'R7', msg('grant.datashareIamAllowedPrincipalsDisabled'), [resource.id, ...records.map(grant => grant.id)], {
       kind: records.length || resource.iamAllowedPrincipals === true ? 'inputConflict' : undefined,
       sources: [datashareSource],
@@ -671,7 +683,13 @@ function pathsFor(ctx, resource, principal, query, allGrants) {
       if (!scope) continue
       const decision = every(scope.decision, identity, bound)
       const share = scope.share && every(scope.share, identity, bound)
-      outcomes.push({ ...scope, decision, share, grantable: every(decision, grantOptionDecision(grant, scope, resource, action)) })
+      // AWS: an EXECUTE grant to the consumer account alone is not sufficient, so neither is one to its organization. It does not mention an administrator as the runtime role.
+      const adminAlone = action === 'EXECUTE' && principal.admin === 'full' && principal.account !== resource.account
+        && (aggregateTypes.includes(ctx.principals.get(grant.principalId)?.type) || /^\d{12}$/.test(grant.principalId))
+      outcomes.push({
+        ...scope, share, grantable: every(decision, grantOptionDecision(grant, scope, resource, action)),
+        decision: adminAlone ? every(decision, result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), [grant.id, resource.id, principal.id], { sources: udfSources })) : decision,
+      })
     }
   }
   tablePermissionConflicts(ctx, resource, outcomes)
@@ -1116,7 +1134,7 @@ export function evaluateGrant(snapshot, principal, operation, entries, query = {
   for (const action of targetActions) {
     if (!downstream || action === 'DATA_LOCATION_ACCESS' && grant.upstreamId) {
       checks.push(sharing(ctx, grant, checkTarget, recipient, action, true, principal.account))
-    }
+    } else if (checkTarget.type === 'udf') checks.push(udfTransport(ctx, grant, checkTarget))
     if (!downstream && (recipient.account !== anchor.account || ['ou', 'organization'].includes(recipient.type))) {
       checks.push(shareVersion(ctx, checkTarget, recipient, grant, action, operation))
     }

@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { evaluateOperation } from '../site/operations.mjs'
 import { simulate } from '../site/simulator.mjs'
+import { parseSnapshot } from '../site/snapshot.mjs'
 import { resourceArn } from '../site/iam.mjs'
 import { demoQuery, demoSnapshot } from '../site/demo.mjs'
 
 const principal = { id: 'p', type: 'iamRole', account: 'B' }
 const region = 'us-east-1'
 const columns = [{ name: 'id', type: 'int' }, { name: 'secret', type: 'string' }]
+const imported = snapshot => parseSnapshot(JSON.stringify(snapshot))
 const resource = (id, type, parentId, fields = {}) =>
   ({ id, type, parentId, name: id, account: 'B', region, encryption: { type: 'none' }, ...fields })
 const catalog = resource('c', 'catalog')
@@ -142,6 +144,18 @@ test('T21 and T40 P2-2 ordinary table creation checks location and datashare blo
   }).status, 'deny')
 })
 
+test('T40 P2-2 CreateTable is denied in a datashare database reached through a link or mapped by its Catalog', () => {
+  const link = resource('dl', 'databaseLink', 'c', { targetId: 'd' })
+  const federation = 'redshiftDatashare'
+  const create = (targetId, root = catalog, target = database) => scenario({ type: 'CreateTable', targetId, path: 's3://example/new' }, {
+    resources: [root, target, table, link]
+  }).status
+  assert.equal(create('d'), 'allow')
+  assert.equal(create('dl'), 'allow')
+  assert.equal(create('dl', catalog, { ...database, federation }), 'deny')
+  assert.equal(create('d', { ...catalog, federation }), 'deny')
+})
+
 const athena = {
   type: 'AthenaSelect', targetId: 't', columns: ['id'], workgroupMode: 'iam',
   workgroupArn: 'workgroup', resultMode: 'managed', evidence: { resultConfiguration: 'allow' }
@@ -235,6 +249,164 @@ test('T38 P2-5 the root Catalog grant is required along with every key/value', (
   assert.equal(scenario(operation, { ...changes, permissions: { 'tag:GRANT_WITH_LF_TAG_EXPRESSION': deny } }).status, 'deny')
 })
 
+test('T38 P2-5 a grant only on a child Catalog cannot save an expression in the full simulator', () => {
+  const create = { id: 'create', principalId: 'p', permissions: ['CREATE_LF_TAG_EXPRESSION'] }
+  const snapshot = {
+    schemaVersion: 1, resources: [catalog, resource('sub', 'catalog', 'c')], principals: [principal],
+    lfTags: [{ id: 'tag', name: 'dept', account: 'B', region, catalogId: 'c', key: 'dept', values: ['sales'] }],
+    iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:CreateLFTagExpression', resource: '*', status: 'allow' }],
+    completeness: { grants: 'complete', resources: 'complete' }
+  }
+  const decide = (grantedOn, catalogId) => simulate(imported({ ...snapshot, grants: [
+    { ...create, selector: { type: 'named', resourceId: grantedOn } },
+    { ...create, id: 'value', selector: { type: 'named', resourceId: 'tag' }, permissions: ['GRANT_WITH_LF_TAG_EXPRESSION'] }
+  ] }), { principalId: 'p', region, operation: { type: 'CreateLFTagExpression', catalogId, expression: { dept: ['sales'] } } }).operation.status
+  for (const requested of ['sub', 'c', undefined]) {
+    assert.equal(decide('sub', requested), 'deny')
+    assert.equal(decide('c', requested), 'allow')
+  }
+})
+
+test('T38 P2-5 the root Catalog of another account cannot supply the permission', () => {
+  const foreign = resource('foreign', 'catalog', undefined, { account: 'A' })
+  const tag = resource('tag', 'lfTag', 'foreign', { account: 'A', key: 'dept', values: ['sales'] })
+  const result = scenario({ type: 'CreateLFTagExpression', catalogId: 'foreign', expression: { dept: ['sales'] } }, {
+    resources: [catalog, foreign, tag]
+  })
+  assert.equal(step(result, 'rootCatalog'), 'deny')
+})
+
+test('T38 P2-5 a full administrator of the root Catalog account needs no grant to create an expression', () => {
+  const iam = { id: 'iam', principalId: 'p', action: 'lakeformation:CreateLFTagExpression', resource: '*', status: 'allow' }
+  const tag = { id: 'tag', name: 'dept', account: 'B', region, catalogId: 'c', key: 'dept', values: ['sales'] }
+  const create = (fields, { expression = { dept: ['sales'] }, root = catalog, ...changes } = {}) => simulate(imported({
+    schemaVersion: 1, resources: [root, resource('sub', 'catalog', 'c')], principals: [{ ...principal, ...fields }], grants: [], iam: [iam],
+    lfTags: [tag], completeness: { grants: 'complete', resources: 'complete', iam: 'complete' }, ...changes
+  }), { principalId: 'p', region, operation: { type: 'CreateLFTagExpression', catalogId: root.deleted ? 'c' : 'sub', expression } }).operation
+  const full = { admin: 'full' }
+  const result = create(full)
+  assert.equal(result.status, 'allow')
+  assert.ok(result.steps.find(item => item.id === 'rootCatalog').evidence.some(item => item.code === 'operation.expressionAdmin'))
+  for (const fields of [{}, { admin: 'readOnly' }, { ...full, account: 'A' }]) assert.equal(create(fields).status, 'deny')
+  for (const expression of [{ dept: ['hr'] }, { dept: ['sales', 'hr'] }, { team: ['sales'] }]) assert.equal(create(full, { expression }).status, 'deny')
+  assert.notEqual(create(full, { iam: [] }).status, 'allow')
+  assert.equal(create(full, { iam: [{ ...iam, status: 'deny' }] }).status, 'deny')
+  const gone = { ...tag, id: 'gone', deleted: true }
+  assert.equal(create(full, { lfTags: [gone] }).status, 'deny')
+  assert.equal(create(full, { lfTags: [gone, tag] }).status, 'allow')
+  const noRoot = create(full, { root: { ...catalog, deleted: true } })
+  assert.equal(noRoot.status, 'deny')
+  assert.equal(step(noRoot, 'rootCatalog'), 'deny')
+})
+
+test('T38 P2-5 a full administrator of the root Catalog account needs no grant to update or delete an expression', () => {
+  const tag = { id: 'tag', name: 'dept', account: 'B', region, catalogId: 'c', key: 'dept', values: ['sales'] }
+  const saved = { id: 'e', name: 'e', account: 'B', region, catalogId: 'c', expression: { dept: ['sales'] } }
+  const west = resource('west', 'catalog', undefined, { region: 'us-west-2' })
+  const run = (type, { fields = { admin: 'full' }, record = {}, request = {}, root = catalog, requestRegion = region, ...changes } = {}) => simulate(imported({
+    schemaVersion: 1, resources: [root, resource('sub', 'catalog', 'c'), west], principals: [{ ...principal, ...fields }], grants: [], lfTags: [tag],
+    expressions: [{ ...saved, ...record }], iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:' + type, resource: '*', status: 'allow' }],
+    completeness: { grants: 'complete', resources: 'complete', iam: 'complete' }, ...changes
+  }), { principalId: 'p', region: requestRegion, operation: { type, targetId: 'e', expression: { dept: ['sales'] }, ...request } }).operation
+  for (const type of ['UpdateLFTagExpression', 'DeleteLFTagExpression']) {
+    const allowed = run(type)
+    assert.equal(allowed.status, 'allow')
+    assert.ok(allowed.steps.find(item => item.id === 'expressionPermission').evidence.some(item => item.code === 'operation.expressionAdmin'))
+    for (const changes of [{ record: { catalogId: 'sub' } }, { record: { account: undefined, region: undefined } }, { request: { catalogId: 'c' } }]) {
+      assert.equal(run(type, changes).status, 'allow')
+    }
+    for (const changes of [
+      { fields: {} }, { fields: { admin: 'readOnly' } }, { fields: { admin: 'full', account: 'A' } }, { record: { deleted: true } }, { root: { ...catalog, deleted: true } },
+      { record: { account: 'A', catalogId: undefined }, request: { catalogId: 'c' } }, { record: { account: undefined, region: undefined, catalogId: undefined }, request: { catalogId: 'c' } },
+      { request: { targetId: 'c' } }, { request: { catalogId: 'west' } }, { requestRegion: 'us-west-2' }
+    ]) assert.equal(run(type, changes).status, 'deny', type + ' ' + JSON.stringify(changes))
+    assert.equal(run(type, { iam: [] }).status, 'unknown')
+    assert.equal(step(run(type, { expressions: [] }), 'expressionPermission'), 'unknown')
+  }
+  for (const type of ['GetLFTagExpression', 'ListLFTagExpressions']) {
+    assert.ok(run(type).steps.find(item => item.id === 'expressionPermission').evidence.every(item => item.code !== 'operation.expressionAdmin'))
+  }
+  const update = changes => run('UpdateLFTagExpression', changes).status
+  for (const expression of [{ dept: ['hr'] }, { team: ['sales'] }]) assert.equal(update({ request: { expression } }), 'deny')
+  assert.equal(update({ lfTags: [{ ...tag, deleted: true }] }), 'deny')
+})
+
+test('T38 P2-5 the administrator exception for expressions applies only to plain records', () => {
+  const [home, far] = ['111122223333', '222233334444']
+  const inHome = (id, type, fields) => resource(id, type, 'c', { account: home, ...fields })
+  const unscoped = { account: undefined, region: undefined }
+  const nowhere = { catalogId: undefined }
+  const [west, foreign] = [{ id: 'west', region: 'us-west-2' }, { id: 'foreign', account: far }].map(item => ({ ...resource(item.id, 'catalog'), account: home, ...item }))
+  const [sub, dead] = [{}, { deleted: true }].map(fields => inHome('sub', 'catalog', fields))
+  const below = { ...sub, id: 'below', name: 'below', parentId: 'sub' }
+  const link = inHome('link', 'catalogLink', { targetId: 'sub' })
+  const second = { ...resource('second', 'catalog'), account: home }
+  const tag = { id: 'tag', name: 'dept', key: 'dept', account: home, region, catalogId: 'c', values: ['sales'] }
+  const another = fields => ({ tags: [{ ...tag, id: 'another', ...fields }] })
+  const [onRoot, onTag] = [['c', 'CREATE_LF_TAG_EXPRESSION'], ['tag', 'GRANT_WITH_LF_TAG_EXPRESSION']].map(([resourceId, permission]) =>
+    ({ id: 'on-' + resourceId, principalId: 'p', selector: { type: 'named', resourceId }, permissions: [permission] }))
+  const onExpression = { ...onRoot, id: 'on-e', selector: { type: 'named', resourceId: 'e' }, permissions: ['ALTER', 'DROP'] }
+  const decide = (type, selfReference, { root, resources = [], record, tag: fields, tags = [], catalogId, grants = [], admin = 'full', known = 'complete' }) => simulate(imported({
+    schemaVersion: 1, resources: [{ ...catalog, account: home, catalogId: selfReference, ...root }, ...resources], principals: [{ ...principal, account: home, admin }], grants,
+    lfTags: [{ ...tag, ...fields }, ...tags], expressions: [{ id: 'e', name: 'e', account: home, region, catalogId: 'c', expression: { dept: ['sales'] }, ...record }],
+    iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:' + type, resource: '*', status: 'allow' }],
+    completeness: { grants: 'complete', resources: known, iam: 'complete' }
+  }), { principalId: 'p', region, operation: { type, targetId: type.startsWith('Create') ? undefined : 'e', catalogId, expression: { dept: ['Sales'] } } }).operation.status
+  const [create, update, remove] = ['CreateLFTagExpression', 'UpdateLFTagExpression', 'DeleteLFTagExpression']
+  const check = (types, expected, scenes) => {
+    for (const type of types) for (const scene of scenes) for (const selfReference of ['c', undefined]) {
+      assert.equal(decide(type, selfReference, scene), expected, type + ' ' + JSON.stringify({ selfReference, ...scene }))
+    }
+  }
+
+  check([create, update, remove], 'allow', [{}, { resources: [sub, below], catalogId: 'below' }, { resources: [{ ...second, deleted: true }] }, { grants: [onRoot, onExpression] }, { grants: [onTag] }])
+  check([create, update, remove], 'deny', [
+    { resources: [dead], catalogId: 'sub' }, { resources: [dead, below], catalogId: 'below' }, { resources: [sub, link], catalogId: 'link' },
+    { resources: [second], catalogId: 'c' }
+  ])
+  check([update, remove], 'allow', [{ resources: [sub, below], record: { catalogId: 'below', ...unscoped } }, { record: nowhere }, { record: { ...nowhere, parentId: 'c', ...unscoped } }])
+  check(['GetLFTagExpression', 'ListLFTagExpressions'], 'deny', [{ record: { ...nowhere, parentId: 'c', ...unscoped } }])
+  check([remove], 'allow', [{ tag: { values: ['hr'] } }])
+  check([update, remove], 'deny', [
+    { record: { account: far } }, { record: { region: 'us-west-2' } }, { record: { ...nowhere, region: undefined } },
+    { resources: [dead], record: { catalogId: 'sub', ...unscoped } }, { resources: [dead, below], record: { catalogId: 'below', ...unscoped } },
+    { resources: [dead], record: { parentId: 'sub', ...unscoped } }, { resources: [dead], record: { parentId: 'c', catalogId: 'sub', ...unscoped } },
+    { record: { catalogId: 'unseen' }, catalogId: 'c' }, { record: { parentId: 'c', catalogId: 'unseen' } }, { resources: [sub, link], record: { catalogId: 'link' } }
+  ])
+  check([create, update], 'allow', [
+    { tag: nowhere }, { tag: { name: 'hr', key: 'DEPT' } }, { resources: [sub], tag: { catalogId: 'sub' } }, { tag: { values: ['SALES', 'hr'], tagValues: ['hr', 'sales'] } }, { tag: { values: undefined, tagValues: ['sales'] } },
+    another({ deleted: true }), another({ name: 'team', key: 'team' }), another({ region: 'us-west-2', catalogId: undefined }),
+    { resources: [dead, below], ...another({ account: far, catalogId: 'below' }) },
+    { root: { key: 'hr', values: ['hr'] }, tag: { key: undefined, values: undefined, tagValues: ['sales'] } },
+    another({ key: { toString: 'x' } }), another({ key: { toString: 'x' }, account: far, catalogId: undefined })
+  ])
+  for (const grants of [[], [onTag]]) {
+    check([create, update], 'deny', [
+      { resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [west], tag: { catalogId: 'west' } }, { tag: { catalogId: 'unseen' } },
+      { resources: [sub, link], tag: { catalogId: 'link' } }, { tag: { tagValues: ['sales', 'hr'] } }, { tag: { values: ['hr'], tagValues: ['sales'] } }, { tag: { values: ['hr'] }, known: 'partial' },
+      another({}), another({ values: ['hr'] }), another({ values: undefined }), another({ account: far }), another({ account: far, parentId: 'unseen' }),
+      { resources: [inHome('listed', 'lfTag', { key: 'dept', values: ['sales'] })] },
+      { root: { key: 'dept' }, tag: { name: 'hr', key: undefined } }, { tag: { key: ['dept'] } }, { tag: { values: ['sales', 123], tagValues: ['sales', '123'] } },
+      ...[null, false, 'sales', 123, [['sales']], [{ toString: 'x' }]].flatMap(list => [{ tag: { tagValues: list } }, { tag: { values: list } }, { tag: { values: undefined, tagValues: list } }])
+    ].map(scene => ({ ...scene, grants })))
+    check([create, update], 'unknown', [
+      { tag: { values: undefined } }, { tag: { values: undefined }, ...another({ deleted: true }) },
+      { root: { values: ['sales'] }, tag: { values: undefined } }, { root: { tagValues: ['sales'] }, tag: { values: undefined } }
+    ].map(scene => ({ ...scene, grants })))
+  }
+  for (const admin of [undefined, 'full']) {
+    check([create, update], 'allow', [{ resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [second], catalogId: 'c' }, { tag: { values: undefined } }, another({ values: ['hr'] }),
+      { root: { key: 'dept', values: ['sales'] }, tag: { name: 'hr', key: undefined, values: undefined } }, { tag: { values: false } }, { tag: { values: 'hr' } }]
+      .map(scene => ({ ...scene, admin, grants: [onRoot, onExpression, onTag] })))
+  }
+})
+
+test('T38 P2-5 a child Catalog whose parent is not in the scenario does not count as the root', () => {
+  const subcatalog = resource('sub', 'catalog', 'c')
+  const result = scenario({ type: 'CreateLFTagExpression', catalogId: 'sub', expression: { dept: ['sales'] } }, { resources: [subcatalog] })
+  assert.equal(step(result, 'rootCatalog'), 'unknown')
+})
+
 test('T38 and T43 P2-6 every reference table needs registration, GetTable and grantable SELECT', () => {
   const policy = resource('policy', 'rlsPolicy', 'c')
   const ref = { ...table, registration: 'lf' }
@@ -245,6 +417,72 @@ test('T38 and T43 P2-6 every reference table needs registration, GetTable and gr
   assert.equal(scenario(operation, { ...changes, iam: input => input.action === 'glue:GetTable' ? deny : allow }).status, 'deny')
   assert.equal(scenario(operation, { ...changes, resources: [catalog, database, table, policy] }).status, 'deny')
   assert.equal(scenario({ ...operation, references: ['unspecified'] }, changes).status, 'unknown')
+})
+
+test('T38 P2-6 proposed RLS creation and update accept only live registered base tables of the policy Catalog', () => {
+  const ref = { ...table, registration: 'lf' }
+  const other = { ...ref, id: 'other', name: 'other' }
+  const resources = [catalog, database, resource('policy', 'rlsPolicy', 'c'), resource('c2', 'catalog'), resource('d2', 'database', 'c2')]
+  for (const operation of [{ type: 'CreateRLSPolicy', catalogId: 'c' }, { type: 'UpdateRLSPolicy', targetId: 'policy' }]) {
+    const check = (fields, changes) => scenario({ ...operation, references: ['t'] }, { resources: [...resources, { ...ref, ...fields }], ...changes }).status
+    assert.equal(check(), 'allow')
+    assert.equal(check({ registration: 'hybrid' }), 'allow')
+    for (const unsuitable of [{ type: 'view' }, { type: 'tableLink' }, { deleted: true }, { account: 'A' }, { parentId: 'd2' }, { registration: 'unregistered' }]) {
+      assert.equal(check(unsuitable), 'deny', operation.type + ' ' + JSON.stringify(unsuitable))
+    }
+    assert.equal(check({ registration: undefined, location: undefined }), 'unknown')
+    assert.equal(check({}, { permissions: { 't:SELECT:grantable': deny } }), 'deny')
+    assert.equal(check({}, { iam: input => input.action === 'glue:GetTable' ? deny : allow }), 'deny')
+    const both = (references, changes, fields) => scenario({ ...operation, references }, { resources: [...resources, ref, { ...other, ...fields }], ...changes }).status
+    assert.equal(both(['t', 'other']), 'allow')
+    assert.equal(both(['t', 'other'], { permissions: { 'other:SELECT:grantable': deny } }), 'deny')
+    assert.equal(both(['t', 'other'], { iam: input => input.action === 'glue:GetTable' && input.resource === 'other' ? deny : allow }), 'deny')
+    assert.equal(both(['t', 'other'], {}, { registration: 'unregistered' }), 'deny')
+    assert.equal(both(['t', 'unseen']), 'unknown')
+    const query = (sql, references) => scenario({ ...operation, references, predicate: `EXISTS (SELECT 1 FROM ${sql})` }, { resources: [...resources, ref] }).status
+    assert.equal(query('d.t'), 'unknown')
+    assert.equal(query('d.t', ['t']), 'allow')
+    assert.equal(query('"B".d.t', ['t']), 'allow')
+    for (const sql of ['"111122223333".d.t', '"111122223333".d.t a WHERE a.id = 1', 'd.t a JOIN "111122223333".d.t b ON a.id = b.id']) {
+      assert.equal(query(sql, ['t']), 'deny')
+    }
+    const unknownCreator = scenario({ ...operation, references: ['t'], predicate: 'EXISTS (SELECT 1 FROM "111122223333".d.t)' }, {
+      resources: [...resources, ref], principal: { ...principal, account: undefined }
+    })
+    assert.equal(step(unknownCreator, 'referenceTables'), 'unknown')
+    for (const sql of ['"awsdatacatalog".d.t', '"111122223333".t']) assert.equal(query(sql, ['t']), 'unknown')
+    const [creator, ...owned] = [principal, ...resources, ref].map(item => ({ ...item, account: '444455556666' }))
+    assert.equal(scenario({ ...operation, references: ['t'], predicate: 'EXISTS (SELECT 1 FROM "444455556666".d.t)' }, {
+      resources: owned, principal: creator
+    }).status, 'allow')
+  }
+})
+
+test('T43 P2-6 a reference table the SQL does not name cannot decide an unresolved predicate', () => {
+  const ref = { ...table, registration: 'lf' }
+  const resources = [catalog, database, resource('policy', 'rlsPolicy', 'c'), resource('c2', 'catalog'), resource('d2', 'database', 'c2', { name: 'd' })]
+  for (const operation of [{ type: 'CreateRLSPolicy', catalogId: 'c' }, { type: 'UpdateRLSPolicy', targetId: 'policy' }]) {
+    const check = (sql, fields, permissions, references = ['t']) => scenario({ ...operation, predicate: `EXISTS (SELECT 1 FROM ${sql})`, references }, {
+      resources: [...resources, { ...ref, id: 'other', name: 'other' }, { ...ref, ...fields }], permissions
+    })
+    const denied = { 't:SELECT:grantable': deny }
+    for (const sql of ['d.ghost g WHERE g.n = 1', 'elsewhere.t g WHERE g.n = 1']) {
+      const result = check(sql, {}, denied)
+      assert.equal(result.status, 'unknown')
+      assert.equal(step(result, 'referenceTables'), 'unknown')
+    }
+    for (const sql of ['D.T a WHERE a.ghost = 1', 'd.ghost g JOIN d.t a ON a.id = g.n']) {
+      assert.equal(step(check(sql), 'policyPredicate'), 'unknown')
+      assert.equal(check(sql).status, 'unknown')
+      assert.equal(check(sql, {}, denied).status, 'deny')
+      assert.equal(check(sql, {}, denied, ['other', 't']).status, 'deny')
+      assert.equal(check(sql, { parentId: undefined }, denied).status, 'deny')
+    }
+    for (const unsuitable of [{ deleted: true }, { account: 'A' }, { parentId: 'd2' }]) {
+      assert.equal(check('d.t a WHERE a.id = 1', unsuitable).status, 'deny')
+    }
+    assert.equal(check('(d.t) WHERE 1 = 1', {}, denied).status, 'deny')
+  }
 })
 
 test('T38 policy metadata and policy attachments have different LF checks', () => {
@@ -262,6 +500,33 @@ test('T44 P2-1 ordinary cross-account views require all underlying shares and sa
   baseLink.name = 'different'
   glueRead(baseLink)
   assert.equal(step(run(query), 'source'), 'deny')
+})
+
+test('T44 P2-1 every base table of a shared ordinary view needs its own share and local same-name link', () => {
+  const shared = { ...table, account: 'A' }
+  const second = { ...shared, id: 't2', name: 't2' }
+  const view = resource('v', 'view', 'd', {
+    account: 'A', columns, viewType: 'athena', viewRangeKnown: true, baseTables: ['t', 't2'].map(tableId => ({ tableId, columns: ['id'] }))
+  })
+  const link = (targetId, fields) => resource(targetId + '-link', 'tableLink', 'd', { name: targetId, targetId, ...fields })
+  const source = ({ links = [link('t'), link('t2')], shares = { t: allow, t2: allow }, fields } = {}) => step(scenario({ ...athena, targetId: 'v' }, {
+    resources: [catalog, database, shared, second, { ...view, ...fields }, link('v'), ...links],
+    entries: Object.fromEntries(Object.entries(shares).map(([id, share]) => [id, { share }]))
+  }), 'source')
+  assert.equal(source(), 'allow')
+  assert.equal(source({ shares: { t: deny, t2: deny } }), 'deny')
+  assert.equal(source({ shares: { t: allow, t2: deny } }), 'deny')
+  assert.equal(source({ shares: { t: allow } }), 'unknown')
+  for (const links of [[], [link('t2', { name: 'different' })], [link('t2', { account: 'A' })]]) {
+    assert.equal(source({ links: [link('t'), ...links] }), 'deny')
+  }
+  assert.equal(source({ fields: { baseTables: [...view.baseTables, { tableId: 'unseen', columns: ['id'] }] } }), 'unknown')
+  const through = linkId => source({ fields: { baseTables: [view.baseTables[0], { ...view.baseTables[1], linkId }] } })
+  assert.equal(through('t2-link'), 'allow')
+  assert.equal(through('t-link'), 'deny')
+  const unshared = { links: [], shares: { t: deny, t2: deny } }
+  assert.equal(source({ ...unshared, fields: { viewType: 'securityDefiner', definerId: 'job', definerTrust: true, engineSupported: true } }), 'allow')
+  assert.equal(source({ ...unshared, fields: { account: 'B' } }), 'allow')
 })
 
 test('T45 Glue Spark FGAC applies the same-name link requirement independently of Glue metadata', () => {
@@ -283,6 +548,62 @@ test('T36 P2-4 EMR governed UDF execution requires independent transport and exe
   assert.equal(scenario(operation, changes).status, 'unknown')
   assert.equal(scenario({ ...operation, shareMechanism: 'ram' }, changes).status, 'deny')
   assert.equal(scenario({ ...operation, shareMechanism: 'emr', evidence: { ...operation.evidence, udfArtifact: 'allow' } }, changes).status, 'allow')
+})
+
+test('T36 P2-4 an unstated UDF mechanism stays uncertain and observed EXECUTE decides the EMR path', () => {
+  const udf = resource('f', 'udf', 'd', { account: 'A', governanceMode: 'LAKE_FORMATION' })
+  const operation = {
+    type: 'ExecuteUDF', targetId: 'f', engine: 'emrServerless', mode: 'fgac', engineVersion: '7.14.0', shareMechanism: 'emr',
+    executionPrincipalId: 'job', udfDeclared: true, udfArtifact: true, evidence: { udfExecute: 'allow' }
+  }
+  const run = (fields, execute = { status: 'unknown', evidence: [] }, target = udf) => scenario({ ...operation, ...fields }, {
+    resources: [catalog, database, table, target], permissions: { 'f:EXECUTE': execute }
+  })
+  assert.equal(run().status, 'allow')
+  assert.equal(run({ evidence: {} }).status, 'unknown')
+  assert.equal(run({ evidence: { udfExecute: 'deny' } }).status, 'deny')
+  assert.equal(run({ shareMechanism: undefined }).status, 'unknown')
+  assert.equal(run({ engine: 'emrEc2', engineVersion: 'emr-spark-8.2.0', udfApproved: true }).status, 'allow')
+  const local = run({ shareMechanism: undefined, evidence: {} }, allow, { ...udf, account: 'B' })
+  assert.equal(step(local, 'udfShare'), undefined)
+  assert.equal(local.status, 'allow')
+})
+
+test('T36 P2-4 EXECUTE evidence that contradicts the scenario is uncertain in the full simulator', () => {
+  const [producer, consumer] = ['111122223333', '222233334444']
+  const resources = [catalog, database, resource('f', 'udf', 'd', { governanceMode: 'LAKE_FORMATION' })].map(item => ({ ...item, account: producer }))
+  const grant = { id: 'execute', principalId: 'job', selector: { type: 'named', resourceId: 'f' }, permissions: ['EXECUTE'], effective: true, mechanism: 'emr' }
+  const run = (grants, fields, admin) => simulate({
+    schemaVersion: 1, resources, grants, principals: [{ ...principal, id: 'job', account: consumer, admin, memberships: ['org'] },
+      { id: consumer, type: 'account', account: consumer }, { id: 'org', type: 'organization', account: producer }],
+    shares: [{ id: 'ram', status: 'accepted', mechanism: 'ram', producerAccount: producer, consumerAccount: consumer }],
+    iam: resources.map(item => ({
+      id: 'iam-' + item.id, principalId: 'job', action: 'glue:GetUserDefinedFunction', resource: resourceArn(item, resources), status: 'allow'
+    })),
+    completeness: { grants: 'complete', resources: 'complete', shares: 'complete' }
+  }, { principalId: 'job', region, operation: {
+    type: 'ExecuteUDF', targetId: 'f', engine: 'emrServerless', mode: 'fgac', engineVersion: '7.14.0', shareMechanism: 'emr',
+    executionPrincipalId: 'job', udfDeclared: true, udfArtifact: true, evidence: { udfExecute: 'allow' }, ...fields
+  } }).operation
+  const throughRam = { ...grant, mechanism: undefined, shareId: 'ram' }
+  const accountOnly = { ...grant, principalId: consumer, grantable: ['EXECUTE'] }
+  assert.equal(run([grant]).status, 'allow')
+  const mixed = { ...grant, shareId: 'ram' }
+  const orphan = { ...mixed, upstreamId: 'gone' }
+  for (const [grants, fields] of [[[throughRam]], [[accountOnly]], [[mixed]], [[orphan]], [[grant], { evidence: { udfExecute: 'deny' } }]]) {
+    const result = run(grants, fields)
+    assert.equal(result.status, 'unknown')
+    assert.ok(result.steps.find(item => item.id === 'udfExecute').evidence.some(item => item.kind === 'inputConflict'))
+  }
+  assert.equal(run([mixed], { evidence: { udfExecute: 'deny' } }).status, 'deny')
+  assert.equal(run([{ ...grant, effective: undefined }]).status, 'allow')
+  assert.equal(run([throughRam], { evidence: {} }).status, 'deny')
+  assert.equal(run([throughRam], { evidence: { udfExecute: 'unknown' } }).status, 'unknown')
+  assert.equal(run([grant], { shareMechanism: 'ram' }).status, 'deny')
+  for (const only of [accountOnly, { ...accountOnly, principalId: 'org' }]) {
+    assert.equal(run([only], { evidence: {} }, 'full').status, 'unknown')
+    for (const observed of ['allow', 'deny']) assert.equal(run([only], { evidence: { udfExecute: observed } }, 'full').status, observed)
+  }
 })
 
 test('T17 GetTable on the IAM hybrid pathway returns the full metadata', () => {
@@ -624,6 +945,54 @@ test('#5 P3-1 T44 changing only the Athena view link name blocks execution despi
   assert.equal(step(renamed, 'source'), 'allow')
   assert.equal(step(renamed, 'engineLink'), 'deny')
   assert.equal(renamed.status, 'deny')
+})
+
+test('T44 P2-1 a shared ordinary view reached through a same-name database link is uncertain', () => {
+  const setup = (links = [], change = () => {}) => {
+    const fixture = crossAccountAthena()
+    const { snapshot, view, dbLink, glueRead } = fixture
+    delete view.baseTables[0].linkId
+    dbLink.name = 'd'
+    change(fixture)
+    glueRead(dbLink)
+    snapshot.resources = snapshot.resources.filter(item => item.type !== 'tableLink' || links.includes(item.id))
+    return extra => {
+      const result = fixture.run({ targetId: 'v', ...extra })
+      return [result.status, step(result, 'engineLink'), step(result, 'source')]
+    }
+  }
+  const named = [{ databaseId: 'db-link' }, { linkId: 'db-link' }]
+  for (const request of [{}, ...named]) {
+    assert.deepEqual(setup()(request), ['unknown', 'unknown', 'unknown'])
+    for (const change of [
+      ({ dbLink }) => { dbLink.name = 'other' },
+      ({ dbLink }) => { dbLink.targetId = 'consumer-db' },
+      ({ dbLink }) => { dbLink.account = '111122223333' },
+      ({ snapshot }) => { snapshot.grants = snapshot.grants.filter(item => item.id !== 'read-db-link') }
+    ]) assert.deepEqual(setup([], change)(request), ['deny', 'deny', 'deny'])
+  }
+  const hidden = ({ snapshot }) => {
+    snapshot.grants = snapshot.grants.filter(item => item.id !== 'read-db-link')
+    snapshot.completeness.resources = 'partial'
+  }
+  assert.deepEqual(setup([], hidden)(), ['unknown', 'unknown', 'unknown'])
+  const both = ['base-link', 'view-link']
+  assert.deepEqual(setup(both)(), ['allow', 'allow', 'allow'])
+  for (const request of named) assert.deepEqual(setup(both)(request), ['unknown', 'unknown', 'allow'])
+  assert.deepEqual(setup(['view-link'])(), ['unknown', 'allow', 'unknown'])
+  assert.deepEqual(setup(both, ({ view }) => { view.baseTables[0].linkId = 'db-link' })(), ['unknown', 'allow', 'unknown'])
+  const unreadable = ({ snapshot }) => { snapshot.grants = snapshot.grants.filter(item => item.id !== 'read-view-link') }
+  assert.deepEqual(setup(both, unreadable)(), ['unknown', 'unknown', 'allow'])
+  assert.deepEqual(setup(both, unreadable)({ targetId: 'view-link' }), ['deny', 'deny', 'allow'])
+  const definer = ({ view }) => { Object.assign(view, { viewType: 'securityDefiner', definerId: 'p', definerTrust: true, engineSupported: true }) }
+  assert.equal(setup([], definer)(named[0])[1], 'deny')
+  const [westCatalog, westDatabase] = [resource('west', 'catalog'), resource('west-d', 'database', 'west', { name: 'd' })].map(item => ({ ...item, region: 'us-west-2' }))
+  const localView = resource('v', 'view', 'west-d', { region: 'us-west-2', columns, viewType: 'athena', viewRangeKnown: true, baseTables: [{ tableId: 't', columns: ['id'] }] })
+  const localResources = [catalog, westCatalog, westDatabase, { ...table, region: 'us-west-2', parentId: 'west-d' }, localView,
+    resource('db-link', 'databaseLink', 'c', { name: 'd', targetId: 'west-d' })]
+  for (const request of [{}, ...named]) assert.equal(step(scenario({ ...athena, targetId: 'v', ...request }, { resources: localResources }), 'engineLink'), 'deny')
+  assert.equal(setup()({ targetId: 't', ...named[0] })[0], 'allow')
+  assert.equal(setup()({ type: 'GlueSparkSelect', targetId: 't', mode: 'fgac', executionPrincipalId: 'p', ...named[0] })[1], 'deny')
 })
 
 test('#5 P2-8 T43 a second unqualified reference cannot disappear from a proposed RLS update', () => {
