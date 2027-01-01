@@ -609,6 +609,30 @@ test('P2-4 T36 an account-only EXECUTE grant leaves an administrator as the runt
   for (const action of ['SELECT', 'DESCRIBE']) assert.equal(can(scene([onTable]), 't', action, bAdmin), 'allow')
 })
 
+test('P2-4 T36 an EXECUTE grant to an organization alone leaves a member account administrator as the runtime role uncertain', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const memberships = ['org']
+  const [role, admin] = [customer, bAdmin].map(item => ({ ...item, memberships }))
+  for (const type of ['organization', 'ou']) {
+    const upper = grant('upper', 'org', named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })
+    const toAdmin = { ...upper, id: 'to-admin', principalId: admin.id, grantable: [] }
+    const regrant = { ...toAdmin, upstreamId: 'upper', grantorId: admin.id }
+    const onTable = grant('table', 'org', named('t'), ['SELECT', 'DESCRIBE'], { shareId: 's', grantable: ['SELECT', 'DESCRIBE'] })
+    const scene = (...grants) => sample({
+      resources: [catalog, db, tbl, udf], grants, shares: [share], principals: [role, admin, bAdmin, ownerAdmin, account, { id: 'org', account: a, type }]
+    })
+    const decision = permission(entry(scene(upper), udf.id, admin), 'EXECUTE')
+    assert.equal(decision.status, 'unknown')
+    assert.ok(decision.evidence.every(item => item.kind !== 'inputConflict'))
+    for (const grants of [[toAdmin], [upper, regrant], [upper, toAdmin]]) assert.equal(can(scene(...grants), udf.id, 'EXECUTE', admin), 'allow')
+    assert.equal(can(scene(upper), udf.id, 'EXECUTE', role), 'deny')
+    assert.equal(can(scene(upper), udf.id, 'EXECUTE', { ...admin, memberships: [] }), 'deny')
+    assert.equal(can(scene(upper), udf.id, 'EXECUTE', admin, true), 'allow')
+    assert.equal(propose(scene(upper), { ...regrant, principalId: role.id }, admin).status, 'allow')
+    for (const action of ['SELECT', 'DESCRIBE']) assert.equal(can(scene(onTable), 't', action, admin), 'allow')
+  }
+})
+
 test('T38 scoped LF tag vocabulary can be imported outside the Catalog resource list', () => {
   const tag = { id: 'tag', account: a, region, catalogId: 'c', key: 'dept', values: ['sales', 'hr'] }
   const snapshot = sample({ lfTags: [tag], grants: [grant('admin', p.id, named('tag'), ['MANAGE_TAG_POLICY'], { tagValues: ['sales'] })] })

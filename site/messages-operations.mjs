@@ -535,9 +535,9 @@ export default {
     "CREATE_LF_TAG_EXPRESSION は、対象アカウントおよびリージョンのルート Catalog で許可されている必要があります。",
   ],
   'operation.expressionAdmin': [
-    "全权数据湖管理员可在本账号创建 LF-Tag 表达式。",
-    "Full data lake administrators can create LF-Tag expressions in their account.",
-    "全権限を持つデータレイク管理者は、自分のアカウントで LF-Tag 式を作成できます。",
+    "全权数据湖管理员可在本账号创建、更新和删除 LF-Tag 表达式。",
+    "Full data lake administrators can create, update and delete LF-Tag expressions in their account.",
+    "全権限を持つデータレイク管理者は、自分のアカウントで LF-Tag 式を作成、更新、削除できます。",
   ],
   'operation.rlsAdminPolicy': [
     "全权数据湖管理员可管理本账号的 RLS 策略和附件。",

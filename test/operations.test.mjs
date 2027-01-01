@@ -304,6 +304,39 @@ test('T38 P2-5 a full administrator of the root Catalog account needs no grant t
   for (const fields of [{}, full]) assert.equal(create(fields, { ...unlisted, grants }).status, 'allow')
 })
 
+test('T38 P2-5 a full administrator of the root Catalog account needs no grant to update or delete an expression', () => {
+  const tag = { id: 'tag', name: 'dept', account: 'B', region, catalogId: 'c', key: 'dept', values: ['sales'] }
+  const saved = { id: 'e', name: 'e', account: 'B', region, catalogId: 'c', expression: { dept: ['sales'] } }
+  const west = resource('west', 'catalog', undefined, { region: 'us-west-2' })
+  const run = (type, { fields = { admin: 'full' }, record = {}, request = {}, root = catalog, requestRegion = region, ...changes } = {}) => simulate(imported({
+    schemaVersion: 1, resources: [root, resource('sub', 'catalog', 'c'), west], principals: [{ ...principal, ...fields }], grants: [], lfTags: [tag],
+    expressions: [{ ...saved, ...record }], iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:' + type, resource: '*', status: 'allow' }],
+    completeness: { grants: 'complete', resources: 'complete', iam: 'complete' }, ...changes
+  }), { principalId: 'p', region: requestRegion, operation: { type, targetId: 'e', expression: { dept: ['sales'] }, ...request } }).operation
+  for (const type of ['UpdateLFTagExpression', 'DeleteLFTagExpression']) {
+    const allowed = run(type)
+    assert.equal(allowed.status, 'allow')
+    assert.ok(allowed.steps.find(item => item.id === 'expressionPermission').evidence.some(item => item.code === 'operation.expressionAdmin'))
+    for (const changes of [{ record: { catalogId: 'sub' } }, { record: { account: undefined, region: undefined } }, { request: { catalogId: 'c' } }]) {
+      assert.equal(run(type, changes).status, 'allow')
+    }
+    for (const changes of [
+      { fields: {} }, { fields: { admin: 'readOnly' } }, { fields: { admin: 'full', account: 'A' } }, { record: { deleted: true } }, { root: { ...catalog, deleted: true } },
+      { record: { account: 'A', catalogId: undefined }, request: { catalogId: 'c' } }, { record: { account: undefined, region: undefined, catalogId: undefined }, request: { catalogId: 'c' } },
+      { request: { targetId: 'c' } }, { request: { catalogId: 'west' } }, { requestRegion: 'us-west-2' }
+    ]) assert.equal(run(type, changes).status, 'deny', type + ' ' + JSON.stringify(changes))
+    assert.equal(run(type, { iam: [] }).status, 'unknown')
+    assert.equal(step(run(type, { expressions: [] }), 'expressionPermission'), 'unknown')
+  }
+  for (const type of ['GetLFTagExpression', 'ListLFTagExpressions']) {
+    assert.ok(run(type).steps.find(item => item.id === 'expressionPermission').evidence.every(item => item.code !== 'operation.expressionAdmin'))
+  }
+  const update = changes => run('UpdateLFTagExpression', changes).status
+  for (const expression of [{ dept: ['hr'] }, { team: ['sales'] }]) assert.equal(update({ request: { expression } }), 'deny')
+  assert.equal(update({ lfTags: [{ ...tag, deleted: true }] }), 'deny')
+  assert.equal(update({ lfTags: [{ ...tag, values: undefined }] }), 'unknown')
+})
+
 test('T38 P2-5 a child Catalog whose parent is not in the scenario does not count as the root', () => {
   const subcatalog = resource('sub', 'catalog', 'c')
   const result = scenario({ type: 'CreateLFTagExpression', catalogId: 'sub', expression: { dept: ['sales'] } }, { resources: [subcatalog] })
@@ -477,7 +510,8 @@ test('T36 P2-4 EXECUTE evidence that contradicts the scenario is uncertain in th
   const resources = [catalog, database, resource('f', 'udf', 'd', { governanceMode: 'LAKE_FORMATION' })].map(item => ({ ...item, account: producer }))
   const grant = { id: 'execute', principalId: 'job', selector: { type: 'named', resourceId: 'f' }, permissions: ['EXECUTE'], effective: true, mechanism: 'emr' }
   const run = (grants, fields, admin) => simulate({
-    schemaVersion: 1, resources, grants, principals: [{ ...principal, id: 'job', account: consumer, admin }, { id: consumer, type: 'account', account: consumer }],
+    schemaVersion: 1, resources, grants, principals: [{ ...principal, id: 'job', account: consumer, admin, memberships: ['org'] },
+      { id: consumer, type: 'account', account: consumer }, { id: 'org', type: 'organization', account: producer }],
     shares: [{ id: 'ram', status: 'accepted', mechanism: 'ram', producerAccount: producer, consumerAccount: consumer }],
     iam: resources.map(item => ({
       id: 'iam-' + item.id, principalId: 'job', action: 'glue:GetUserDefinedFunction', resource: resourceArn(item, resources), status: 'allow'
@@ -502,8 +536,10 @@ test('T36 P2-4 EXECUTE evidence that contradicts the scenario is uncertain in th
   assert.equal(run([throughRam], { evidence: {} }).status, 'deny')
   assert.equal(run([throughRam], { evidence: { udfExecute: 'unknown' } }).status, 'unknown')
   assert.equal(run([grant], { shareMechanism: 'ram' }).status, 'deny')
-  assert.equal(run([accountOnly], { evidence: {} }, 'full').status, 'unknown')
-  for (const observed of ['allow', 'deny']) assert.equal(run([accountOnly], { evidence: { udfExecute: observed } }, 'full').status, observed)
+  for (const only of [accountOnly, { ...accountOnly, principalId: 'org' }]) {
+    assert.equal(run([only], { evidence: {} }, 'full').status, 'unknown')
+    for (const observed of ['allow', 'deny']) assert.equal(run([only], { evidence: { udfExecute: observed } }, 'full').status, observed)
+  }
 })
 
 test('T17 GetTable on the IAM hybrid pathway returns the full metadata', () => {

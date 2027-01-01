@@ -996,23 +996,27 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const root = operation.catalogId && !specifiedCatalog ? undefined : rootCatalog(specifiedCatalog ?? expression)
     const creating = type === 'CreateLFTagExpression'
     const updating = type === 'UpdateLFTagExpression'
-    if ((creating || updating) && root && (root.account !== principal.account ||
+    const outOfScope = root && (root.account !== principal.account ||
       [query.region, operation.region].some(value => value && value !== root.region) ||
       specifiedCatalog && !['catalog', 'catalogLink'].includes(specifiedCatalog.type) ||
-      updating && expression && catalogOf(expression) && rootOf(expression)?.id !== root.id)) {
+      updating && expression && catalogOf(expression) && rootOf(expression)?.id !== root.id)
+    if ((creating || updating) && outOfScope) {
       add('rootCatalog', finding('expressionCatalogScope', 'deny', msg('operation.expressionRootScopeMismatch'),
         source.expression, [root.id, specifiedCatalog?.id, expression?.id], 'R9', 'inputConflict'))
       add('managementIam', lfIam(type))
       return
     }
-    const adminDecision = creating && principal.admin === 'full' && root?.account === principal.account && !deleted(root) ?
+    // The administrator's own right needs a recorded expression whose root Catalog is the requested one.
+    const owned = creating || (updating || type === 'DeleteLFTagExpression') && expression?.type === 'lfTagExpression' &&
+      (expression.account ?? expression.catalogId) && !deleted(expression) && rootCatalog(expression) === root
+    const adminDecision = owned && principal.admin === 'full' && root && !outOfScope && !deleted(root) ?
       finding('expressionAdmin', 'allow', msg('operation.expressionAdmin'), source.expressionAdmin, [root.id], 'R9') : undefined
     const action = { UpdateLFTagExpression: 'ALTER', DeleteLFTagExpression: 'DROP', GetLFTagExpression: 'DESCRIBE', ListLFTagExpressions: 'DESCRIBE' }[type]
     if (creating) {
       add('rootCatalog', together(adminDecision ?? permission(root, 'CREATE_LF_TAG_EXPRESSION'), finding('rootCatalog', root ? 'allow' : 'unknown',
         msg('operation.expressionRootPermission'), source.expression, [root?.id], 'R9')))
     } else {
-      add('expressionPermission', permission(expression, action))
+      add('expressionPermission', adminDecision ?? permission(expression, action))
     }
     if (creating || updating) add('tagValues', tagChecks(operation.expression ?? operation.proposedResource?.expression,
       'GRANT_WITH_LF_TAG_EXPRESSION', root, adminDecision))
