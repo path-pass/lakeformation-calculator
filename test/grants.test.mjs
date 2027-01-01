@@ -585,6 +585,23 @@ test('P2-4 T36 a proposed UDF re-grant inside the consumer account gets the tran
   assert.equal(propose(snapshot, grant('new', customer.id, named('t'), ['SELECT'], { upstreamId: 'table', mechanism: 'ram' }), bAdmin).status, 'allow')
 })
 
+test('P2-4 T36 a UDF re-grant that states a mechanism other than EMR or RAM is uncertain', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const upper = grant('upper', b, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })
+  const scene = (...grants) => sample({ resources: [catalog, db, tbl, udf], grants, shares: [{ ...share, mechanism: 'glue' }] })
+  const decide = fields => {
+    const lower = { ...upper, id: 'lower', principalId: customer.id, upstreamId: 'upper', grantorId: bAdmin.id, grantable: [], mechanism: undefined, ...fields }
+    return [propose(scene(upper), lower, bAdmin), permission(entry(scene(upper, lower), udf.id, customer), 'EXECUTE')]
+  }
+  for (const fields of [{ mechanism: 'unknown' }, { mechanism: 'glue' }, { shareMechanism: 'Glue' }, { shareId: 's' }]) {
+    for (const decision of decide(fields)) {
+      assert.equal(decision.status, 'unknown', JSON.stringify(fields))
+      assert.ok(decision.evidence.every(item => item.kind !== 'inputConflict'))
+    }
+  }
+  for (const fields of [{}, { mechanism: 'EMR' }]) assert.deepEqual(decide(fields).map(decision => decision.status), ['allow', 'allow'])
+})
+
 test('P2-4 T36 an account-only EXECUTE grant leaves an administrator as the runtime role uncertain but able to re-grant', () => {
   const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
   const upper = grant('upper', b, named(udf.id), ['EXECUTE'], { mechanism: 'emr', effective: true, grantable: ['EXECUTE'] })

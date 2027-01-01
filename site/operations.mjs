@@ -945,6 +945,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     return candidates.length === 1 ? candidates[0] : undefined
   }
   const lfIam = action => iam('lakeformation:' + action, '*')
+  // An administrator's own right to an expression needs recorded facts that agree: the record and every Catalog above it are live, in the account and Region of the root.
+  const agrees = (item, root) => Boolean(item) && [...ancestry(item), ...ancestry(object(item.catalogId))].every(part => !deleted(part) &&
+    ['account', 'region'].every(key => part[key] === undefined || part[key] === root[key]))
   const tagChecks = (expression, action, owner, adminDecision) => {
     if (!owner?.account || !owner.region) return unresolved('tagCatalog', owner?.id)
     if (expression === undefined) {
@@ -975,7 +978,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
             candidate === '*' || typeof candidate === 'string' && candidate.toLowerCase() === value.toLowerCase()))
           const fallback = entry?.missing ?? missing(scopeId, msg('operation.tagValuePermissionUnconfirmed', { key, value }), source.expression, [tag.id])
           const explicit = scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action)
-          const grant = !adminDecision || explicit.status === 'allow' || deleted(tag) ? explicit :
+          const grant = !adminDecision || explicit.status === 'allow' || !agrees(tag, owner) ? explicit :
             tag.values ?? tag.tagValues ? adminDecision : missing(scopeId, msg('operation.tagValueMissing', { key, value }), source.expression, [tag.id])
           const resolved = own(operation.evidence, scopeId)
           if (resolved === undefined) return grant
@@ -1006,10 +1009,11 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       add('managementIam', lfIam(type))
       return
     }
-    // The administrator's own right needs a recorded expression whose root Catalog is the requested one.
     const owned = creating || (updating || type === 'DeleteLFTagExpression') && expression?.type === 'lfTagExpression' &&
-      (expression.account ?? expression.catalogId) && !deleted(expression) && rootCatalog(expression) === root
-    const adminDecision = owned && principal.admin === 'full' && root && !outOfScope && !deleted(root) ?
+      (expression.account ?? expression.catalogId) && rootCatalog(expression) === root
+    const involved = [specifiedCatalog ?? root, creating ? root : expression,
+      specifiedCatalog?.type === 'catalogLink' ? linkTarget(snapshot, specifiedCatalog, index) : root]
+    const adminDecision = owned && principal.admin === 'full' && root && !outOfScope && involved.every(item => agrees(item, root)) ?
       finding('expressionAdmin', 'allow', msg('operation.expressionAdmin'), source.expressionAdmin, [root.id], 'R9') : undefined
     const action = { UpdateLFTagExpression: 'ALTER', DeleteLFTagExpression: 'DROP', GetLFTagExpression: 'DESCRIBE', ListLFTagExpressions: 'DESCRIBE' }[type]
     if (creating) {

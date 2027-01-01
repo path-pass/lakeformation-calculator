@@ -337,6 +337,42 @@ test('T38 P2-5 a full administrator of the root Catalog account needs no grant t
   assert.equal(update({ lfTags: [{ ...tag, values: undefined }] }), 'unknown')
 })
 
+test('T38 P2-5 the administrator exception for expressions holds only when the recorded facts agree', () => {
+  const [home, far] = ['111122223333', '222233334444']
+  const inHome = (id, type, fields) => resource(id, type, 'c', { account: home, ...fields })
+  const [west, foreign] = [{ id: 'west', region: 'us-west-2' }, { id: 'foreign', account: far }].map(item => ({ ...resource(item.id, 'catalog'), account: home, ...item }))
+  const sub = inHome('sub', 'catalog')
+  const dead = { ...sub, deleted: true }
+  const below = { ...sub, id: 'below', name: 'below', parentId: 'sub' }
+  const link = targetId => inHome('link', 'catalogLink', { targetId })
+  const unscoped = { account: undefined, region: undefined }
+  const decide = (type, { resources = [], record, tag, catalogId }) => simulate(imported({
+    schemaVersion: 1, resources: [{ ...catalog, account: home, catalogId: 'c' }, ...resources], principals: [{ ...principal, account: home, admin: 'full' }], grants: [],
+    lfTags: [{ id: 'tag', name: 'dept', key: 'dept', account: home, region, catalogId: 'c', values: ['sales'], ...tag }],
+    expressions: [{ id: 'e', name: 'e', account: home, region, catalogId: 'c', expression: { dept: ['sales'] }, ...record }],
+    iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:' + type, resource: '*', status: 'allow' }],
+    completeness: { grants: 'complete', resources: 'complete', iam: 'complete' }
+  }), { principalId: 'p', region, operation: { type, targetId: type.startsWith('Create') ? undefined : 'e', catalogId, expression: { dept: ['sales'] } } }).operation.status
+  const [create, update, remove] = ['CreateLFTagExpression', 'UpdateLFTagExpression', 'DeleteLFTagExpression']
+  const check = (types, expected, scenes) => {
+    for (const type of types) for (const scene of scenes) assert.equal(decide(type, scene), expected, type + ' ' + JSON.stringify(scene))
+  }
+  check([update, remove], 'allow', [{ resources: [sub, below], record: { catalogId: 'below', ...unscoped } }])
+  check([update, remove], 'deny', [
+    { record: { account: far } }, { record: { region: 'us-west-2' } },
+    { resources: [dead], record: { catalogId: 'sub', ...unscoped } }, { resources: [dead, below], record: { catalogId: 'below', ...unscoped } },
+    { resources: [dead], record: { parentId: 'sub', ...unscoped } }, { resources: [dead], record: { parentId: 'c', catalogId: 'sub', ...unscoped } },
+    { record: { catalogId: 'unseen' }, catalogId: 'c' }
+  ])
+  check([create, update, remove], 'allow', [{ resources: [sub, below], catalogId: 'below' }, { resources: [sub, link('sub')], catalogId: 'link' }])
+  check([create, update, remove], 'deny', [
+    { resources: [dead], catalogId: 'sub' }, { resources: [dead, below], catalogId: 'below' },
+    { resources: [sub, { ...link('sub'), deleted: true }], catalogId: 'link' }, { resources: [dead, link('sub')], catalogId: 'link' },
+    { resources: [foreign, link('foreign')], catalogId: 'link' }, { resources: [west, link('west')], catalogId: 'link' }, { resources: [link('unseen')], catalogId: 'link' }
+  ])
+  check([create, update], 'deny', [{ resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [west], tag: { catalogId: 'west' } }])
+})
+
 test('T38 P2-5 a child Catalog whose parent is not in the scenario does not count as the root', () => {
   const subcatalog = resource('sub', 'catalog', 'c')
   const result = scenario({ type: 'CreateLFTagExpression', catalogId: 'sub', expression: { dept: ['sales'] } }, { resources: [subcatalog] })

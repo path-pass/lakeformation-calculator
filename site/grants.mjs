@@ -339,7 +339,7 @@ function crossAccountGrantUnsupported(resource, action, grant, recipient) {
     || recipient?.type === 'identityCenter' || Boolean(grant?.condition)
 }
 
-// How a UDF grant reaches the consumer: allow for EMR, deny for RAM, unknown for a conflict or a value that is not text.
+// How a UDF grant reaches the consumer: allow for EMR, deny for RAM, unknown for anything else it states, notApplicable when it states nothing.
 function udfTransport(ctx, grant, resource) {
   const record = ctx.shares.get(grant.shareId)
   const ids = [grant.id, resource.id, record?.id]
@@ -349,7 +349,8 @@ function udfTransport(ctx, grant, resource) {
     return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { kind: 'inputConflict', sources: udfSources })
   }
   if (modes[0] === 'ram') return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
-  return known(modes[0] === 'emr' ? 'allow' : 'notApplicable')
+  if (modes.length && modes[0] !== 'emr') return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
+  return known(modes.length ? 'allow' : 'notApplicable')
 }
 
 function sharing(ctx, grant, resource, recipient, action, proposed = false, consumerAccount) {
