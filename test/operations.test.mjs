@@ -346,8 +346,8 @@ test('T38 P2-5 the administrator exception for expressions applies only to plain
   const [onRoot, onTag] = [['c', 'CREATE_LF_TAG_EXPRESSION'], ['tag', 'GRANT_WITH_LF_TAG_EXPRESSION']].map(([resourceId, permission]) =>
     ({ id: 'on-' + resourceId, principalId: 'p', selector: { type: 'named', resourceId }, permissions: [permission] }))
   const onExpression = { ...onRoot, id: 'on-e', selector: { type: 'named', resourceId: 'e' }, permissions: ['ALTER', 'DROP'] }
-  const decide = (type, selfReference, { resources = [], record, tag: fields, tags = [], catalogId, grants = [], admin = 'full', known = 'complete' }) => simulate(imported({
-    schemaVersion: 1, resources: [{ ...catalog, account: home, catalogId: selfReference }, ...resources], principals: [{ ...principal, account: home, admin }], grants,
+  const decide = (type, selfReference, { root, resources = [], record, tag: fields, tags = [], catalogId, grants = [], admin = 'full', known = 'complete' }) => simulate(imported({
+    schemaVersion: 1, resources: [{ ...catalog, account: home, catalogId: selfReference, ...root }, ...resources], principals: [{ ...principal, account: home, admin }], grants,
     lfTags: [{ ...tag, ...fields }, ...tags], expressions: [{ id: 'e', name: 'e', account: home, region, catalogId: 'c', expression: { dept: ['sales'] }, ...record }],
     iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:' + type, resource: '*', status: 'allow' }],
     completeness: { grants: 'complete', resources: known, iam: 'complete' }
@@ -374,20 +374,29 @@ test('T38 P2-5 the administrator exception for expressions applies only to plain
     { record: { catalogId: 'unseen' }, catalogId: 'c' }, { record: { parentId: 'c', catalogId: 'unseen' } }, { resources: [sub, link], record: { catalogId: 'link' } }
   ])
   check([create, update], 'allow', [
-    { tag: nowhere }, { resources: [sub], tag: { catalogId: 'sub' } }, { tag: { values: ['SALES', 'hr'], tagValues: ['hr', 'sales'] } }, { tag: { values: undefined, tagValues: ['sales'] } },
+    { tag: nowhere }, { tag: { name: 'hr', key: 'DEPT' } }, { resources: [sub], tag: { catalogId: 'sub' } }, { tag: { values: ['SALES', 'hr'], tagValues: ['hr', 'sales'] } }, { tag: { values: undefined, tagValues: ['sales'] } },
     another({ deleted: true }), another({ name: 'team', key: 'team' }), another({ region: 'us-west-2', catalogId: undefined }),
-    { resources: [dead, below], ...another({ account: far, catalogId: 'below' }) }
+    { resources: [dead, below], ...another({ account: far, catalogId: 'below' }) },
+    { root: { key: 'hr', values: ['hr'] }, tag: { key: undefined, values: undefined, tagValues: ['sales'] } },
+    another({ key: { toString: 'x' } }), another({ key: { toString: 'x' }, account: far, catalogId: undefined })
   ])
   for (const grants of [[], [onTag]]) {
     check([create, update], 'deny', [
       { resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [west], tag: { catalogId: 'west' } }, { tag: { catalogId: 'unseen' } },
       { resources: [sub, link], tag: { catalogId: 'link' } }, { tag: { tagValues: ['sales', 'hr'] } }, { tag: { values: ['hr'], tagValues: ['sales'] } }, { tag: { values: ['hr'] }, known: 'partial' },
-      another({}), another({ values: ['hr'] }), another({ values: undefined }), another({ account: far }), another({ account: far, parentId: 'unseen' })
+      another({}), another({ values: ['hr'] }), another({ values: undefined }), another({ account: far }), another({ account: far, parentId: 'unseen' }),
+      { resources: [inHome('listed', 'lfTag', { key: 'dept', values: ['sales'] })] },
+      { root: { key: 'dept' }, tag: { name: 'hr', key: undefined } }, { tag: { key: ['dept'] } }, { tag: { values: ['sales', 123], tagValues: ['sales', '123'] } },
+      ...[null, false, 'sales', 123, [['sales']], [{ toString: 'x' }]].flatMap(list => [{ tag: { tagValues: list } }, { tag: { values: list } }, { tag: { values: undefined, tagValues: list } }])
     ].map(scene => ({ ...scene, grants })))
-    check([create, update], 'unknown', [{ tag: { values: undefined }, grants }, { tag: { values: undefined }, ...another({ deleted: true }), grants }])
+    check([create, update], 'unknown', [
+      { tag: { values: undefined } }, { tag: { values: undefined }, ...another({ deleted: true }) },
+      { root: { values: ['sales'] }, tag: { values: undefined } }, { root: { tagValues: ['sales'] }, tag: { values: undefined } }
+    ].map(scene => ({ ...scene, grants })))
   }
   for (const admin of [undefined, 'full']) {
-    check([create, update], 'allow', [{ resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [second], catalogId: 'c' }, { tag: { values: undefined } }, another({ values: ['hr'] })]
+    check([create, update], 'allow', [{ resources: [foreign], tag: { catalogId: 'foreign' } }, { resources: [second], catalogId: 'c' }, { tag: { values: undefined } }, another({ values: ['hr'] }),
+      { root: { key: 'dept', values: ['sales'] }, tag: { name: 'hr', key: undefined, values: undefined } }, { tag: { values: false } }, { tag: { values: 'hr' } }]
       .map(scene => ({ ...scene, admin, grants: [onRoot, onExpression, onTag] })))
   }
 })

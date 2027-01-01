@@ -945,6 +945,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     return candidates.length === 1 ? candidates[0] : undefined
   }
   const lfIam = action => iam('lakeformation:' + action, '*')
+  // The tags as recorded. The ones in `index` also carry the fields of their Catalog.
+  const recordedTags = () => [...resources, ...(snapshot.lfTags ?? []).map(tag => ({ ...tag, type: 'lfTag' }))]
+    .filter(item => item.type === 'lfTag' && typeof (item.key ?? item.name) === 'string')
   // AWS: full administrators manage LF-Tag expressions without a grant. Applied only when every record is plain: live, in the one live root Catalog of the
   // caller's account and Region, under live Catalogs without links, and with one live tag for each key. Otherwise the recorded grants decide.
   const administers = (root, records, expression) => {
@@ -954,11 +957,12 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       chain(item).every(part => inScope(part) && !deleted(part) &&
         [part.parentId, part.catalogId].every(above => above === undefined || object(above)?.type === 'catalog'))
     const plainTag = ([key, values]) => {
-      const live = [...index.values()].filter(item => item.type === 'lfTag' && String(item.key ?? item.name).toLowerCase() === key.toLowerCase() &&
+      const live = recordedTags().filter(item => (item.key ?? item.name).toLowerCase() === key.toLowerCase() &&
         (inScope(item) || chain(item).includes(root)) && !chain(item).some(deleted))
-      const [listed, other = listed] = [live[0]?.values, live[0]?.tagValues].filter(Boolean).map(list => list.map(value => String(value).toLowerCase()).sort())
-      return live.length === 1 && plain(live[0], 'lfTag') && JSON.stringify(listed) === JSON.stringify(other) &&
-        (!listed || values.every(value => listed.includes(value.toLowerCase())))
+      const lists = [live[0]?.values, live[0]?.tagValues].filter(list => list !== undefined)
+      if (live.length !== 1 || !plain(live[0], 'lfTag') || !lists.every(list => Array.isArray(list) && list.every(value => typeof value === 'string'))) return false
+      const [listed, other = listed] = lists.map(list => list.map(value => value.toLowerCase()).sort())
+      return JSON.stringify(listed) === JSON.stringify(other) && (!listed || values.every(value => listed.includes(value.toLowerCase())))
     }
     return principal.admin === 'full' && Boolean(root) && rootCatalog({ account: principal.account, region: root.region }) === root &&
       [query.region, operation.region].every(value => !value || value === root.region) && records.every(record => plain(...record)) &&
@@ -973,12 +977,12 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       source.expression, [owner.id], 'R9', 'invalidInput')
     const checks = []
     for (const [key, values] of Object.entries(expression)) {
-      const candidates = [...index.values()].filter(item => item.type === 'lfTag' && item.account === owner.account &&
+      const candidates = (adminDecision ? recordedTags() : [...index.values()]).filter(item => item.type === 'lfTag' && item.account === owner.account &&
         item.region === owner.region && String(item.key ?? item.name).toLowerCase() === key.toLowerCase())
       for (const value of values) {
         const matches = candidates.filter(tag => {
           const vocabulary = tag.values ?? tag.tagValues
-          return !vocabulary || vocabulary.some(item => typeof item === 'string' && item.toLowerCase() === value.toLowerCase())
+          return !Array.isArray(vocabulary) || vocabulary.some(item => typeof item === 'string' && item.toLowerCase() === value.toLowerCase())
         })
         const scopeId = 'tag:' + key + ':' + value
         if (!matches.length) {
