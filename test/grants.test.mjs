@@ -494,6 +494,23 @@ test('P2-4 T36 EMR UDF grants need an observed mechanism and a role grant below 
   assert.equal(execute([{ ...upper, grantable: [] }, lower]), 'deny')
 })
 
+test('P2-4 T36 a UDF grant and its share that name different mechanisms are uncertain, also for a re-grant', () => {
+  const udf = { ...tbl, id: 'udf', type: 'udf', governanceMode: 'LAKE_FORMATION' }
+  const direct = grant('direct', customer.id, named(udf.id), ['EXECUTE'], { effective: true })
+  const upper = { ...direct, id: 'upper', principalId: b, mechanism: 'emr', grantable: ['EXECUTE'] }
+  const lower = { ...direct, id: 'lower', upstreamId: 'upper', grantorId: bAdmin.id }
+  for (const [item, ...above] of [[direct], [lower, upper]]) {
+    const execute = (mechanism, shared) => can(sample({
+      resources: [catalog, db, udf], shares: [{ ...share, mechanism: shared }], grants: [{ ...item, mechanism, shareId: 's' }, ...above],
+    }), udf.id, 'EXECUTE', customer)
+    assert.equal(execute('emr', 'emr'), 'allow')
+    assert.equal(execute('ram', 'emr'), 'unknown')
+    assert.equal(execute('emr', 'ram'), 'unknown')
+    for (const shared of ['ram', undefined]) assert.equal(execute('ram', shared), 'deny')
+    assert.equal(execute(undefined, 'ram'), 'deny')
+  }
+})
+
 test('T38 scoped LF tag vocabulary can be imported outside the Catalog resource list', () => {
   const tag = { id: 'tag', account: a, region, catalogId: 'c', key: 'dept', values: ['sales', 'hr'] }
   const snapshot = sample({ lfTags: [tag], grants: [grant('admin', p.id, named('tag'), ['MANAGE_TAG_POLICY'], { tagValues: ['sales'] })] })

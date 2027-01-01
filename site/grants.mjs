@@ -367,16 +367,14 @@ function sharing(ctx, grant, resource, recipient, action, proposed = false, cons
   if (!proposed && actualShare?.status === 'deny') {
     return actualShare
   }
-  if (resource.type === 'udf' && grant.mechanism === 'ram') {
+  const modes = resource.type === 'udf' ? unique([grant.mechanism, record?.mechanism].filter(Boolean)) : []
+  if (modes.length === 1 && modes[0] === 'ram') {
     return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
   }
+  if (grant.upstreamId && modes.length > 1) return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
   if (grant.upstreamId) return !proposed && actualShare ? every(prerequisite, actualShare) : prerequisite
   if (!aggregate && proposed && grantsOption(grant, action)) return result('deny', 'R6', msg('grant.externalPrincipalOptionUnsupported'), ids)
   if (resource.type === 'udf' && !grant.upstreamId) {
-    const modes = unique([grant.mechanism, record?.mechanism].filter(Boolean))
-    if (modes.length === 1 && modes[0] === 'ram') {
-      return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
-    }
     const observedEmr = modes.length === 1 && modes[0] === 'emr' && grant.effective === true && !proposed
     if (!observedEmr || action !== 'EXECUTE') {
       return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })

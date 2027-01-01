@@ -1151,10 +1151,11 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
         finding('udfShare', 'deny', msg('operation.udfRamShareUnsupported'), source.udf, [item.id], 'R6') :
         gate('udfShare', msg('operation.udfEmrCrossAccountGrant'), source.udfEmr, shared, [item.id]))
     }
-    const execute = crossAccount && mechanism?.toLowerCase() !== 'ram' && own(operation.evidence, 'udfExecute') !== undefined ?
-      gate('udfExecute', msg('operation.udfExecuteObserved'), source.udfEmr, undefined, [item.id, actor]) :
-      permission(item, 'EXECUTE', actor)
-    add('udfExecute', execute)
+    const recorded = permission(item, 'EXECUTE', actor)
+    const observe = value => gate('udfExecute', msg('operation.udfExecuteObserved'), source.udfEmr, value, [item.id, actor])
+    const observed = crossAccount && mechanism?.toLowerCase() !== 'ram' && own(operation.evidence, 'udfExecute') !== undefined
+    add('udfExecute', !observed ? recorded :
+      observe(observe().status === 'unknown' ? undefined : { allow: true, deny: false }[recorded.status]))
     add('udfMetadata', glueIam('GetUserDefinedFunction', item, actor, { metadata: true }))
     add('udfArtifact', gate('udfArtifact', msg('operation.udfArtifactAccess'), source.udfEmr, operation.udfArtifact, [item.id]))
     const udfType = operation.udfUse ?? 'query'

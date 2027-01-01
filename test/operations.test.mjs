@@ -389,6 +389,34 @@ test('T36 P2-4 an unstated UDF mechanism stays uncertain and observed EXECUTE de
   assert.equal(local.status, 'allow')
 })
 
+test('T36 P2-4 EXECUTE evidence that contradicts the scenario is uncertain in the full simulator', () => {
+  const [producer, consumer] = ['111122223333', '222233334444']
+  const resources = [catalog, database, resource('f', 'udf', 'd', { governanceMode: 'LAKE_FORMATION' })].map(item => ({ ...item, account: producer }))
+  const grant = { id: 'execute', principalId: 'job', selector: { type: 'named', resourceId: 'f' }, permissions: ['EXECUTE'], effective: true, mechanism: 'emr' }
+  const run = (grants, fields) => simulate({
+    schemaVersion: 1, resources, grants, principals: [{ ...principal, id: 'job', account: consumer }, { id: consumer, type: 'account', account: consumer }],
+    shares: [{ id: 'ram', status: 'accepted', mechanism: 'ram', producerAccount: producer, consumerAccount: consumer }],
+    iam: resources.map(item => ({
+      id: 'iam-' + item.id, principalId: 'job', action: 'glue:GetUserDefinedFunction', resource: resourceArn(item, resources), status: 'allow'
+    })),
+    completeness: { grants: 'complete', resources: 'complete', shares: 'complete' }
+  }, { principalId: 'job', region, operation: {
+    type: 'ExecuteUDF', targetId: 'f', engine: 'emrServerless', mode: 'fgac', engineVersion: '7.14.0', shareMechanism: 'emr',
+    executionPrincipalId: 'job', udfDeclared: true, udfArtifact: true, evidence: { udfExecute: 'allow' }, ...fields
+  } }).operation
+  const throughRam = { ...grant, mechanism: undefined, shareId: 'ram' }
+  const accountOnly = { ...grant, principalId: consumer, grantable: ['EXECUTE'] }
+  assert.equal(run([grant]).status, 'allow')
+  for (const [grants, fields] of [[[throughRam]], [[accountOnly]], [[grant], { evidence: { udfExecute: 'deny' } }]]) {
+    const result = run(grants, fields)
+    assert.equal(result.status, 'unknown')
+    assert.equal(result.steps.find(item => item.id === 'udfExecute').evidence[0].kind, 'inputConflict')
+  }
+  assert.equal(run([throughRam], { evidence: {} }).status, 'deny')
+  assert.equal(run([throughRam], { evidence: { udfExecute: 'unknown' } }).status, 'unknown')
+  assert.equal(run([grant], { shareMechanism: 'ram' }).status, 'deny')
+})
+
 test('T17 GetTable on the IAM hybrid pathway returns the full metadata', () => {
   const parameters = { 'spark.sql.sources.schema.part.0': '{"fields":["id","secret"]}' }
   const item = { ...table, parameters }
