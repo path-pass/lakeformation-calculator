@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { evaluateOperation } from '../site/operations.mjs'
 import { simulate } from '../site/simulator.mjs'
+import { parseSnapshot } from '../site/snapshot.mjs'
 import { resourceArn } from '../site/iam.mjs'
 import { demoQuery, demoSnapshot } from '../site/demo.mjs'
 
 const principal = { id: 'p', type: 'iamRole', account: 'B' }
 const region = 'us-east-1'
 const columns = [{ name: 'id', type: 'int' }, { name: 'secret', type: 'string' }]
+const imported = snapshot => parseSnapshot(JSON.stringify(snapshot))
 const resource = (id, type, parentId, fields = {}) =>
   ({ id, type, parentId, name: id, account: 'B', region, encryption: { type: 'none' }, ...fields })
 const catalog = resource('c', 'catalog')
@@ -251,14 +253,14 @@ test('T38 P2-5 a grant only on a child Catalog cannot save an expression in the 
   const create = { id: 'create', principalId: 'p', permissions: ['CREATE_LF_TAG_EXPRESSION'] }
   const snapshot = {
     schemaVersion: 1, resources: [catalog, resource('sub', 'catalog', 'c')], principals: [principal],
-    lfTags: [{ id: 'tag', catalogId: 'c', key: 'dept', values: ['sales'] }],
+    lfTags: [{ id: 'tag', name: 'dept', account: 'B', region, catalogId: 'c', key: 'dept', values: ['sales'] }],
     iam: [{ id: 'iam', principalId: 'p', action: 'lakeformation:CreateLFTagExpression', resource: '*', status: 'allow' }],
     completeness: { grants: 'complete', resources: 'complete' }
   }
-  const decide = (grantedOn, catalogId) => simulate({ ...snapshot, grants: [
+  const decide = (grantedOn, catalogId) => simulate(imported({ ...snapshot, grants: [
     { ...create, selector: { type: 'named', resourceId: grantedOn } },
     { ...create, id: 'value', selector: { type: 'named', resourceId: 'tag' }, permissions: ['GRANT_WITH_LF_TAG_EXPRESSION'] }
-  ] }, { principalId: 'p', region, operation: { type: 'CreateLFTagExpression', catalogId, expression: { dept: ['sales'] } } }).operation.status
+  ] }), { principalId: 'p', region, operation: { type: 'CreateLFTagExpression', catalogId, expression: { dept: ['sales'] } } }).operation.status
   for (const requested of ['sub', 'c', undefined]) {
     assert.equal(decide('sub', requested), 'deny')
     assert.equal(decide('c', requested), 'allow')
@@ -276,18 +278,30 @@ test('T38 P2-5 the root Catalog of another account cannot supply the permission'
 
 test('T38 P2-5 a full administrator of the root Catalog account needs no grant to create an expression', () => {
   const iam = { id: 'iam', principalId: 'p', action: 'lakeformation:CreateLFTagExpression', resource: '*', status: 'allow' }
-  const create = (fields, expression = { dept: ['sales'] }, allowed = [iam]) => simulate({
-    schemaVersion: 1, resources: [catalog, resource('sub', 'catalog', 'c')], principals: [{ ...principal, ...fields }], grants: [], iam: allowed,
-    lfTags: [{ id: 'tag', catalogId: 'c', key: 'dept', values: ['sales'] }], completeness: { grants: 'complete', resources: 'complete', iam: 'complete' }
-  }, { principalId: 'p', region, operation: { type: 'CreateLFTagExpression', catalogId: 'sub', expression } }).operation
+  const tag = { id: 'tag', name: 'dept', account: 'B', region, catalogId: 'c', key: 'dept', values: ['sales'] }
+  const create = (fields, { expression = { dept: ['sales'] }, root = catalog, ...changes } = {}) => simulate(imported({
+    schemaVersion: 1, resources: [root, resource('sub', 'catalog', 'c')], principals: [{ ...principal, ...fields }], grants: [], iam: [iam],
+    lfTags: [tag], completeness: { grants: 'complete', resources: 'complete', iam: 'complete' }, ...changes
+  }), { principalId: 'p', region, operation: { type: 'CreateLFTagExpression', catalogId: root.deleted ? 'c' : 'sub', expression } }).operation
   const full = { admin: 'full' }
   const result = create(full)
   assert.equal(result.status, 'allow')
   assert.ok(result.steps.find(item => item.id === 'rootCatalog').evidence.some(item => item.code === 'operation.expressionAdmin'))
   for (const fields of [{}, { admin: 'readOnly' }, { ...full, account: 'A' }]) assert.equal(create(fields).status, 'deny')
-  for (const expression of [{ dept: ['hr'] }, { dept: ['sales', 'hr'] }, { team: ['sales'] }]) assert.equal(create(full, expression).status, 'deny')
-  assert.notEqual(create(full, undefined, []).status, 'allow')
-  assert.equal(create(full, undefined, [{ ...iam, status: 'deny' }]).status, 'deny')
+  for (const expression of [{ dept: ['hr'] }, { dept: ['sales', 'hr'] }, { team: ['sales'] }]) assert.equal(create(full, { expression }).status, 'deny')
+  assert.notEqual(create(full, { iam: [] }).status, 'allow')
+  assert.equal(create(full, { iam: [{ ...iam, status: 'deny' }] }).status, 'deny')
+  const gone = { ...tag, id: 'gone', deleted: true }
+  assert.equal(create(full, { lfTags: [gone] }).status, 'deny')
+  assert.equal(create(full, { lfTags: [gone, tag] }).status, 'allow')
+  const noRoot = create(full, { root: { ...catalog, deleted: true } })
+  assert.equal(noRoot.status, 'deny')
+  assert.equal(step(noRoot, 'rootCatalog'), 'deny')
+  const unlisted = { lfTags: [{ ...tag, values: undefined }] }
+  assert.equal(create(full, unlisted).status, 'unknown')
+  const grants = [['c', 'CREATE_LF_TAG_EXPRESSION'], ['tag', 'GRANT_WITH_LF_TAG_EXPRESSION']].map(([resourceId, permission]) =>
+    ({ id: 'on-' + resourceId, principalId: 'p', selector: { type: 'named', resourceId }, permissions: [permission] }))
+  for (const fields of [{}, full]) assert.equal(create(fields, { ...unlisted, grants }).status, 'allow')
 })
 
 test('T38 P2-5 a child Catalog whose parent is not in the scenario does not count as the root', () => {
@@ -331,7 +345,19 @@ test('T38 P2-6 proposed RLS creation and update accept only live registered base
     const query = (sql, references) => scenario({ ...operation, references, predicate: `EXISTS (SELECT 1 FROM ${sql})` }, { resources: [...resources, ref] }).status
     assert.equal(query('d.t'), 'unknown')
     assert.equal(query('d.t', ['t']), 'allow')
-    assert.equal(query('"111122223333".d.t', ['t']), 'unknown')
+    assert.equal(query('"B".d.t', ['t']), 'allow')
+    for (const sql of ['"111122223333".d.t', '"111122223333".d.t a WHERE a.id = 1', 'd.t a JOIN "111122223333".d.t b ON a.id = b.id']) {
+      assert.equal(query(sql, ['t']), 'deny')
+    }
+    const unknownCreator = scenario({ ...operation, references: ['t'], predicate: 'EXISTS (SELECT 1 FROM "111122223333".d.t)' }, {
+      resources: [...resources, ref], principal: { ...principal, account: undefined }
+    })
+    assert.equal(step(unknownCreator, 'referenceTables'), 'unknown')
+    for (const sql of ['"awsdatacatalog".d.t', '"111122223333".t']) assert.equal(query(sql, ['t']), 'unknown')
+    const [creator, ...owned] = [principal, ...resources, ref].map(item => ({ ...item, account: '444455556666' }))
+    assert.equal(scenario({ ...operation, references: ['t'], predicate: 'EXISTS (SELECT 1 FROM "444455556666".d.t)' }, {
+      resources: owned, principal: creator
+    }).status, 'allow')
   }
 })
 
@@ -860,6 +886,11 @@ test('T44 P2-1 a shared ordinary view reached through a same-name database link 
   assert.deepEqual(setup(both, unreadable)({ targetId: 'view-link' }), ['deny', 'deny', 'allow'])
   const definer = ({ view }) => { Object.assign(view, { viewType: 'securityDefiner', definerId: 'p', definerTrust: true, engineSupported: true }) }
   assert.equal(setup([], definer)(named[0])[1], 'deny')
+  const [westCatalog, westDatabase] = [resource('west', 'catalog'), resource('west-d', 'database', 'west', { name: 'd' })].map(item => ({ ...item, region: 'us-west-2' }))
+  const localView = resource('v', 'view', 'west-d', { region: 'us-west-2', columns, viewType: 'athena', viewRangeKnown: true, baseTables: [{ tableId: 't', columns: ['id'] }] })
+  const localResources = [catalog, westCatalog, westDatabase, { ...table, region: 'us-west-2', parentId: 'west-d' }, localView,
+    resource('db-link', 'databaseLink', 'c', { name: 'd', targetId: 'west-d' })]
+  for (const request of [{}, ...named]) assert.equal(step(scenario({ ...athena, targetId: 'v', ...request }, { resources: localResources }), 'engineLink'), 'deny')
   assert.equal(setup()({ targetId: 't', ...named[0] })[0], 'allow')
   assert.equal(setup()({ type: 'GlueSparkSelect', targetId: 't', mode: 'fgac', executionPrincipalId: 'p', ...named[0] })[1], 'deny')
 })

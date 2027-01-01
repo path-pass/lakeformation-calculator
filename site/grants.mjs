@@ -339,6 +339,19 @@ function crossAccountGrantUnsupported(resource, action, grant, recipient) {
     || recipient?.type === 'identityCenter' || Boolean(grant?.condition)
 }
 
+// How a UDF grant reaches the consumer: allow for EMR, deny for RAM, unknown for a conflict or a value that is not text.
+function udfTransport(ctx, grant, resource) {
+  const record = ctx.shares.get(grant.shareId)
+  const ids = [grant.id, resource.id, record?.id]
+  const modes = unique([grant.mechanism, grant.shareMechanism, record?.mechanism].filter(mode => mode != null && mode !== '')
+    .map(mode => typeof mode === 'string' ? mode.toLowerCase() : undefined))
+  if (modes.length > 1 || modes.length && !modes[0]) {
+    return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { kind: 'inputConflict', sources: udfSources })
+  }
+  if (modes[0] === 'ram') return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
+  return known(modes[0] === 'emr' ? 'allow' : 'notApplicable')
+}
+
 function sharing(ctx, grant, resource, recipient, action, proposed = false, consumerAccount) {
   const record = ctx.shares.get(grant.shareId)
   const ids = [grant.id, resource.id, record?.id]
@@ -370,13 +383,11 @@ function sharing(ctx, grant, resource, recipient, action, proposed = false, cons
   if (!grant.upstreamId && !aggregate && proposed && grantsOption(grant, action)) {
     return result('deny', 'R6', msg('grant.externalPrincipalOptionUnsupported'), ids)
   }
-  const modes = resource.type === 'udf'
-    ? unique([grant.mechanism, grant.shareMechanism, record?.mechanism].filter(Boolean).map(mode => String(mode).toLowerCase())) : []
-  if (modes.length > 1) return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { kind: 'inputConflict', sources: udfSources })
-  if (modes[0] === 'ram') return result('deny', 'R6', msg('grant.governedUdfRamUnsupported'), ids, { sources: udfSources })
+  const transport = resource.type === 'udf' ? udfTransport(ctx, grant, resource) : known('notApplicable')
+  if (['deny', 'unknown'].includes(transport.status)) return transport
   if (grant.upstreamId) return !proposed && actualShare ? every(prerequisite, actualShare) : prerequisite
   if (resource.type === 'udf' && !grant.upstreamId) {
-    const observedEmr = modes[0] === 'emr' && grant.effective === true && !proposed
+    const observedEmr = transport.status === 'allow' && grant.effective === true && !proposed
     if (!observedEmr || action !== 'EXECUTE') {
       return result('unknown', 'R6', msg('grant.emrUdfPathUnverified'), ids, { sources: udfSources })
     }
@@ -1122,7 +1133,7 @@ export function evaluateGrant(snapshot, principal, operation, entries, query = {
   for (const action of targetActions) {
     if (!downstream || action === 'DATA_LOCATION_ACCESS' && grant.upstreamId) {
       checks.push(sharing(ctx, grant, checkTarget, recipient, action, true, principal.account))
-    }
+    } else if (checkTarget.type === 'udf') checks.push(udfTransport(ctx, grant, checkTarget))
     if (!downstream && (recipient.account !== anchor.account || ['ou', 'organization'].includes(recipient.type))) {
       checks.push(shareVersion(ctx, checkTarget, recipient, grant, action, operation))
     }

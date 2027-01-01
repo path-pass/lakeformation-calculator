@@ -487,7 +487,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const candidates = explicit ? [link] : resources
     const route = candidate => together(routeLink(candidate, 'GetTable', actor), inContainer(candidate, item))
     const routes = candidates.filter(candidate => eligible(candidate)).map(route)
-    if (sameName && type === 'AthenaSelect' && routes.every(result => result.status === 'deny')) {
+    if (sameName && type === 'AthenaSelect' && item.account !== caller.account && routes.every(result => result.status === 'deny')) {
       const databaseRoute = candidates.filter(candidate => eligible(candidate, true)).map(route).find(result => result.status !== 'deny')
       if (databaseRoute) return together(databaseRoute, missing('engineLink:' + item.id,
         msg('operation.viewDatabaseLinkUnconfirmed'), source.athenaSharing, [item.id]))
@@ -974,7 +974,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
           const available = paths?.filter(path => !path.grant?.tagValues || path.grant.tagValues.some(candidate =>
             candidate === '*' || typeof candidate === 'string' && candidate.toLowerCase() === value.toLowerCase()))
           const fallback = entry?.missing ?? missing(scopeId, msg('operation.tagValuePermissionUnconfirmed', { key, value }), source.expression, [tag.id])
-          const grant = adminDecision ?? (scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action))
+          const explicit = scoped ? either([...(available ?? []).map(path => path.decision), fallback], fallback) : permission(tag, action)
+          const grant = !adminDecision || explicit.status === 'allow' || deleted(tag) ? explicit :
+            tag.values ?? tag.tagValues ? adminDecision : missing(scopeId, msg('operation.tagValueMissing', { key, value }), source.expression, [tag.id])
           const resolved = own(operation.evidence, scopeId)
           if (resolved === undefined) return grant
           return together(grant, gate(scopeId, msg('operation.tagValuePermissionScope', { key, value }), source.expression, undefined, [tag.id]))
@@ -1003,7 +1005,7 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
       add('managementIam', lfIam(type))
       return
     }
-    const adminDecision = creating && principal.admin === 'full' && root?.account === principal.account ?
+    const adminDecision = creating && principal.admin === 'full' && root?.account === principal.account && !deleted(root) ?
       finding('expressionAdmin', 'allow', msg('operation.expressionAdmin'), source.expressionAdmin, [root.id], 'R9') : undefined
     const action = { UpdateLFTagExpression: 'ALTER', DeleteLFTagExpression: 'DROP', GetLFTagExpression: 'DESCRIBE', ListLFTagExpressions: 'DESCRIBE' }[type]
     if (creating) {
@@ -1093,6 +1095,9 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const tablesUnconfirmed = () => add('referenceTables',
       missing('referenceTables', msg('operation.rlsReferenceBindingsUnconfirmed'), source.rlsReferences, [policy?.id, ...referenceIds]))
     if (syntax && syntax.status !== 'allow') add('policyPredicate', syntax)
+    if (syntax && principal.account && syntax.referenceTables.some(parts => parts.length === 3 && /^\d{12}$/.test(parts[0]) && parts[0] !== principal.account)) {
+      return add('referenceTables', finding('referenceTables', 'deny', msg('operation.rlsReferenceTableRequirements'), source.rlsReferences, [policy?.id, ...referenceIds], 'R9'))
+    }
     if (references !== undefined && !Array.isArray(references) || !predicate && !referenceIds.length) return tablesUnconfirmed()
     if (syntax?.hasSubquery && syntax.status === 'allow') {
       const resolved = syntax.referenceTables.map(parts => resolveReferenceTable(parts)?.id)
@@ -1215,8 +1220,8 @@ export function evaluateOperation(snapshot, principal, operation, api, query = {
     const producer = resource?.account ?? grant.producerAccount ?? operation.producerAccount
     const external = recipient?.account && producer && (recipient.account !== producer || ['organization', 'ou'].includes(recipient.type))
     const downstream = principal.account !== producer && recipient?.account === principal.account
-    const mechanism = String(grant.mechanism ?? grant.shareMechanism ?? '').toLowerCase()
-    if (external && !downstream && resource?.type !== 'location' && (resource?.type !== 'udf' || mechanism === 'ram')) {
+    const mechanism = grant.mechanism ?? grant.shareMechanism
+    if (external && !downstream && resource?.type !== 'location' && (resource?.type !== 'udf' || typeof mechanism === 'string' && mechanism.toLowerCase() === 'ram')) {
       add('grantRam', gate('grantRam', msg('operation.grantRamPrerequisites'), source.grant,
         operation.ramReady, [resource?.id, recipient.id]))
     }
